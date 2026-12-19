@@ -1,0 +1,1251 @@
+const plugin = require("@opencode/plugin")
+const ui = require("@opencode/ui")
+
+const DEBOUNCE = 600
+const PARALLEL = 2
+const CACHE_MAX = 1000
+const PAGE_LIMIT = 200
+const MAX_PAGES = 100
+
+const HEADER_HEIGHT = 40
+const LIST_TOP = HEADER_HEIGHT + 1
+const SCROLLBAR_WIDTH = 10
+const SCROLLBAR_THUMB_WIDTH = 6
+const SCROLLBAR_MIN_THUMB = 28
+const ROW_ESTIMATE = 84
+const ROW_GAP = 14
+const FOLLOW_SLACK = 28
+
+const TARGETS = [
+  { value: "zh-Hans", label: "简体中文 (zh-Hans)" },
+  { value: "zh-Hant", label: "繁體中文 (zh-Hant)" },
+  { value: "en", label: "English (en)" },
+  { value: "ja", label: "日本語 (ja)" },
+  { value: "ko", label: "한국어 (ko)" },
+  { value: "fr", label: "Français (fr)" },
+  { value: "de", label: "Deutsch (de)" },
+  { value: "es", label: "Español (es)" },
+  { value: "ru", label: "Русский (ru)" },
+]
+
+const LIMITS = [
+  { value: "10", label: "10" },
+  { value: "30", label: "30" },
+  { value: "60", label: "60" },
+  { value: "0", label: "0" },
+]
+
+function contentKey(source, target) {
+  return `${target}\u0000${source}`
+}
+
+function segmentKey(segment, target) {
+  return `${target}\u0000${segment.trimmed}`
+}
+
+function clock(created) {
+  if (!created || typeof created !== "number") return ""
+  const date = new Date(created)
+  if (!isFinite(date.getTime())) return ""
+  const hours = date.getHours()
+  const minutes = date.getMinutes()
+  return (hours < 10 ? "0" : "") + hours + ":" + (minutes < 10 ? "0" : "") + minutes
+}
+
+function reason(error) {
+  if (error instanceof Error) return error.message
+  if (error && typeof error === "object" && "message" in error) return String(error.message)
+  return String(error)
+}
+
+function clamp(value, min, max) {
+  if (!isFinite(value)) return min
+  return value < min ? min : value > max ? max : value
+}
+
+function cancelHandle(handle) {
+  if (!handle) return
+  try {
+    if (typeof handle.cancel === "function") handle.cancel()
+    else if (typeof task !== "undefined" && task && typeof task.cancel === "function") task.cancel(handle)
+  } catch {}
+}
+
+module.exports = plugin.defineWindow((ctx) => {
+  const Layout = ctx.GetService("Layout")
+  const Server = ctx.GetService("Server")
+  const Sessions = ctx.GetService("Sessions")
+  const Store = ctx.GetService("Store")
+  const I18n = ctx.GetService("I18n")
+  const changed = ctx.CreateSignal()
+  const scrolled = ctx.CreateSignal()
+  const scrollCommand = ctx.CreateSignal()
+  let redrawDeferred = false
+
+  function requestRedraw() {
+    if (redrawDeferred) return
+    redrawDeferred = true
+    const run = () => {
+      redrawDeferred = false
+      changed.Fire()
+    }
+    try {
+      task.defer(run)
+    } catch {
+      run()
+    }
+  }
+
+  const optionTarget = typeof ctx.options.target === "string" && ctx.options.target.trim() ? ctx.options.target.trim() : "zh-Hans"
+  const defaultPrefs = { target: optionTarget, auto: true, limit: 30 }
+  const prefsStore = Store.Value("prefs", defaultPrefs)
+
+  function getPrefs() {
+    const raw = prefsStore.Get()
+    return {
+      target: raw && typeof raw.target === "string" && raw.target ? raw.target : defaultPrefs.target,
+      auto: raw && typeof raw.auto === "boolean" ? raw.auto : defaultPrefs.auto,
+      limit: raw && typeof raw.limit === "number" && isFinite(raw.limit) ? Math.max(0, Math.floor(raw.limit)) : defaultPrefs.limit,
+    }
+  }
+
+  function updatePrefs(patch) {
+    prefsStore.Set(Object.assign({}, getPrefs(), patch))
+    changed.Fire()
+  }
+
+  prefsStore.Changed.Connect(() => changed.Fire())
+
+  /** Translation results shared by every panel in this window, keyed by target + source text. */
+  const translations = new Map()
+  const queue = []
+  const queuedKeys = new Set()
+  const runningKeys = new Set()
+  let running = 0
+
+  /** Per-segment debounce timers and the auto-translate keys for the visible panel. */
+  const timers = new Map()
+  const autoKeys = new Map()
+
+  /** Message state per session. */
+  const states = new Map()
+
+  /** Blocks the user folded, kept for the lifetime of the window. */
+  const collapsed = new Set()
+
+  function getState(sessionId) {
+    let state = states.get(sessionId)
+    if (!state) {
+      state = {
+        started: false,
+        loading: false,
+        loaded: false,
+        error: "",
+        messages: [],
+        revertMessageID: undefined,
+        live: new Map(),
+        attempt: 0,
+        reloadQueued: false,
+        refreshTimer: null,
+        lastMessagesVersion: undefined,
+        trimCache: new Map(),
+        segmentsCache: null,
+        segmentsVersion: -1,
+        autoVersion: "",
+        visibleRows: { first: 0, last: 0, known: false },
+        scroll: {
+          y: 0,
+          maxY: 0,
+          count: 0,
+          layoutKey: "",
+          known: false,
+          detached: false,
+          dragging: false,
+          grabOffset: 0,
+          dragFrac: 0,
+          targetIndex: null,
+          targetTimer: null,
+        },
+      }
+      states.set(sessionId, state)
+    }
+    return state
+  }
+
+  function pruneTranslations() {
+    if (translations.size <= CACHE_MAX) return
+    for (const [key, entry] of translations) {
+      if (translations.size <= CACHE_MAX) break
+      if (entry.status === "translating" || runningKeys.has(key) || queuedKeys.has(key)) continue
+      translations.delete(key)
+    }
+  }
+
+  async function fetchAllMessages(sessionId) {
+    const base = `/api/session/${Server.EncodeUri(sessionId)}/message`
+    let path = `${base}?order=asc&limit=${PAGE_LIMIT}`
+    const messages = []
+    const seen = new Set()
+
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const res = await Server.RequestAsync("GET", path)
+      if (!res || !res.ok) {
+        return { ok: false, error: (res && (res.error || (res.status ? `HTTP ${res.status}` : ""))) || "Request failed" }
+      }
+      const json = res.json
+      const data = Array.isArray(json && json.data) ? json.data : Array.isArray(json) ? json : []
+      let added = 0
+      for (const message of data) {
+        if (!message || typeof message.id !== "string" || seen.has(message.id)) continue
+        seen.add(message.id)
+        messages.push(message)
+        added++
+      }
+      const next = json && json.cursor && json.cursor.next
+      if (!next || added === 0) break
+      path = `${base}?limit=${PAGE_LIMIT}&cursor=${Server.EncodeUri(next)}`
+    }
+
+    return { ok: true, messages }
+  }
+
+  async function loadSession(sessionId) {
+    const state = getState(sessionId)
+    if (state.loading) {
+      state.reloadQueued = true
+      return
+    }
+
+    state.loading = true
+    const attempt = ++state.attempt
+    if (!state.loaded) state.error = ""
+    changed.Fire()
+
+    try {
+      const [messagesResult, sessionResult] = await Promise.all([
+        fetchAllMessages(sessionId),
+        Server.RequestAsync("GET", `/api/session/${Server.EncodeUri(sessionId)}`).catch(() => null),
+      ])
+      if (attempt !== state.attempt) return
+      if (!messagesResult.ok) throw new Error(messagesResult.error)
+
+      state.messages = messagesResult.messages
+      state.trimCache.clear()
+      if (sessionResult && sessionResult.ok && sessionResult.json && sessionResult.json.data) {
+        const revert = sessionResult.json.data.revert
+        state.revertMessageID = revert && typeof revert.messageID === "string" ? revert.messageID : undefined
+      }
+      state.error = ""
+      state.loaded = true
+
+      // Drop folded live blocks once the durable message list contains them.
+      for (const [key, live] of state.live) {
+        if (!live.ended) continue
+        const message = state.messages.find((item) => item.id === live.messageID)
+        if (!message) continue
+        const parts = (Array.isArray(message.content) ? message.content : []).filter(
+          (part) => part && part.type === "reasoning" && typeof part.text === "string" && part.text.trim(),
+        )
+        const liveText = live.text.trim()
+        const found = parts.some((part) => {
+          const text = part.text.trim()
+          return text === liveText || text.startsWith(liveText) || liveText.startsWith(text)
+        })
+        if (found) state.live.delete(key)
+      }
+    } catch (error) {
+      if (attempt === state.attempt) state.error = reason(error)
+    } finally {
+      if (attempt === state.attempt) {
+        state.loading = false
+        changed.Fire()
+        if (state.reloadQueued) {
+          state.reloadQueued = false
+          scheduleRefresh(sessionId, 80)
+        }
+      }
+    }
+  }
+
+  function scheduleRefresh(sessionId, delayMs) {
+    const state = getState(sessionId)
+    if (state.refreshTimer) return
+    state.refreshTimer = task.delay(Math.max(0.01, delayMs / 1000), () => {
+      state.refreshTimer = null
+      task.spawn(() => loadSession(sessionId))
+    })
+  }
+
+  function ensureLoaded(sessionId, messagesVersion, busy) {
+    const state = getState(sessionId)
+    if (!state.started) {
+      state.started = true
+      state.lastMessagesVersion = messagesVersion
+      task.spawn(() => loadSession(sessionId))
+      return
+    }
+    if (messagesVersion !== undefined && messagesVersion !== state.lastMessagesVersion) {
+      state.lastMessagesVersion = messagesVersion
+      if (!busy) scheduleRefresh(sessionId, 350)
+    }
+  }
+
+  function liveKey(messageID, ordinal) {
+    return `${messageID}:${ordinal}`
+  }
+
+  function buildSegments(sessionId) {
+    const state = states.get(sessionId)
+    if (!state) return []
+    const revert = state.revertMessageID
+    const segments = []
+    const byMessage = new Map()
+
+    for (const message of state.messages) {
+      if (!message || typeof message.id !== "string") continue
+      if (revert && !(message.id < revert)) continue
+      if (message.type !== "assistant") continue
+      const content = Array.isArray(message.content) ? message.content : []
+      const messageSegments = []
+      for (let index = 0; index < content.length; index++) {
+        const part = content[index]
+        if (!part || part.type !== "reasoning") continue
+        const text = typeof part.text === "string" ? part.text : ""
+        const segmentId = `${message.id}:${index}`
+        let cached = state.trimCache.get(segmentId)
+        if (!cached || cached.text !== text) {
+          const trimmed = text.trim()
+          cached = { text, trimmed }
+          state.trimCache.set(segmentId, cached)
+        }
+        if (!cached.trimmed) continue
+        const created =
+          (part.time && typeof part.time.created === "number" && part.time.created) ||
+          (message.time && typeof message.time.created === "number" && message.time.created) ||
+          0
+        const segment = { id: segmentId, text, trimmed: cached.trimmed, created }
+        segments.push(segment)
+        messageSegments.push(segment)
+      }
+      if (messageSegments.length) byMessage.set(message.id, messageSegments)
+    }
+
+    const extras = []
+    for (const live of state.live.values()) {
+      if (!live.text || !live.text.trim()) continue
+      if (revert && !(live.messageID < revert)) continue
+      const liveText = live.text
+      const liveTrim = liveText.trim()
+      const candidates = byMessage.get(live.messageID) || []
+      let best = null
+      let bestScore = -1
+      for (const segment of candidates) {
+        const text = segment.text.trim()
+        if (text === liveTrim) {
+          best = segment
+          bestScore = Infinity
+          break
+        }
+        if (text.startsWith(liveTrim) || liveTrim.startsWith(text)) {
+          const score = Math.min(text.length, liveTrim.length)
+          if (score > bestScore) {
+            best = segment
+            bestScore = score
+          }
+        }
+      }
+      if (best) {
+        if (liveText.length > best.text.length) {
+          best.text = liveText
+          best.trimmed = liveTrim
+        }
+        continue
+      }
+      extras.push({
+        id: `live:${liveKey(live.messageID, live.ordinal)}`,
+        text: liveText,
+        trimmed: liveTrim,
+        created: live.created,
+      })
+    }
+    extras.sort((left, right) => left.created - right.created)
+    for (const extra of extras) segments.push(extra)
+    return segments
+  }
+
+  function cancelTimer(segmentId) {
+    const timer = timers.get(segmentId)
+    if (!timer) return
+    cancelHandle(timer.handle)
+    timers.delete(segmentId)
+  }
+
+  function cancelSessionTimers(sessionId) {
+    for (const [segmentId, timer] of timers) {
+      if (timer.sessionId !== sessionId) continue
+      cancelHandle(timer.handle)
+      timers.delete(segmentId)
+    }
+  }
+
+  function scheduleScrollTargetClear(sessionId, delayMs) {
+    const sc = getState(sessionId).scroll
+    cancelHandle(sc.targetTimer)
+    sc.targetTimer = null
+    sc.targetTimer = task.delay(Math.max(0.01, delayMs / 1000), () => {
+      sc.targetTimer = null
+      if (sc.dragging) return
+      if (sc.targetIndex !== null) {
+        sc.targetIndex = null
+        scrollCommand.Fire()
+      }
+    })
+  }
+
+  function setScrollTarget(sessionId, index) {
+    const state = getState(sessionId)
+    const sc = state.scroll
+    const count = state.scroll.count || 0
+    if (count <= 0) return
+    const next = clamp(Math.round(index), 0, count - 1)
+    if (sc.targetIndex === next) {
+      scrolled.Fire()
+      return
+    }
+    sc.targetIndex = next
+    scrollCommand.Fire()
+  }
+
+  function estimateContentHeight(segments, target) {
+    let height = 20
+    for (const segment of segments) {
+      height += 28
+      if (!collapsed.has(segment.id)) {
+        const entry = translations.get(segment.trimmed ? segmentKey(segment, target) : "")
+        if (entry && entry.status === "done" && typeof entry.text === "string" && entry.text) {
+          height += 4 + Math.max(1, Math.ceil(entry.text.length / 34)) * 18
+        } else if (entry && entry.status === "translating") {
+          height += 24
+        } else if (entry && entry.status === "error") {
+          height += 20
+        }
+      }
+      height += ROW_GAP
+    }
+    return height
+  }
+
+  function scrollMetrics(state, panelHeight, segments, target) {
+    const sc = state.scroll
+    const viewportH = Math.max(40, panelHeight - LIST_TOP)
+    const trackH = Math.max(SCROLLBAR_MIN_THUMB, viewportH - 16)
+    let maxY = sc.known ? sc.maxY : 0
+    if (!sc.known || maxY <= 0) {
+      const estimated = estimateContentHeight(segments, target)
+      maxY = Math.max(0, estimated - viewportH)
+    }
+    const contentH = viewportH + maxY
+    const thumbH =
+      maxY <= 0 ? trackH : clamp((trackH * viewportH) / contentH, SCROLLBAR_MIN_THUMB, trackH)
+    const actualFrac = maxY <= 0 ? 0 : clamp(sc.y / maxY, 0, 1)
+    const frac = sc.dragging ? clamp(sc.dragFrac, 0, 1) : actualFrac
+    const thumbTop = (trackH - thumbH) * frac
+    return { viewportH, trackH, maxY, thumbH, frac, thumbTop, maxTop: Math.max(1, trackH - thumbH) }
+  }
+
+  function applyScrollDrag(sessionId, frac, direction, target) {
+    const state = getState(sessionId)
+    const sc = state.scroll
+    const count = state.scroll.count || 0
+    if (count <= 0) return
+    const visibleCount = Math.max(1, state.visibleRows.known ? state.visibleRows.last - state.visibleRows.first + 1 : 6)
+    const topIndex = clamp(Math.round(frac * (count - 1)), 0, count - 1)
+    let targetIndex = topIndex
+    if (direction > 0) targetIndex = Math.min(count - 1, topIndex + visibleCount - 1)
+    else if (direction === 0) targetIndex = sc.targetIndex === null ? topIndex : sc.targetIndex
+    setScrollTarget(sessionId, targetIndex)
+  }
+
+  function pump() {
+    while (running < PARALLEL && queue.length > 0) {
+      const job = queue.shift()
+      queuedKeys.delete(job.key)
+      if (runningKeys.has(job.key)) continue
+      const existing = translations.get(job.key)
+      if (existing && (existing.status === "done" || existing.status === "translating")) continue
+
+      runningKeys.add(job.key)
+      running++
+      task.spawn(async () => {
+        try {
+          await runJob(job)
+        } finally {
+          runningKeys.delete(job.key)
+          running--
+          // Yield before starting the next job so a burst of completions never
+          // piles several synchronous UI rebuilds into one VM slice.
+          task.spawn(async () => {
+            await task.wait()
+            pump()
+          })
+        }
+      })
+    }
+  }
+
+  function enqueue(job) {
+    const existing = translations.get(job.key)
+    if (existing && (existing.status === "done" || existing.status === "translating")) return
+    if (queuedKeys.has(job.key) || runningKeys.has(job.key)) return
+    queue.push(job)
+    queuedKeys.add(job.key)
+    pump()
+  }
+
+  function responseError(res) {
+    const json = res && res.json
+    if (json && typeof json === "object") {
+      if (typeof json.message === "string" && json.message) return json.message
+      if (json.data && typeof json.data.message === "string" && json.data.message) return json.data.message
+    }
+    if (res && typeof res.error === "string" && res.error) return res.error
+    if (res && typeof res.status === "number" && res.status) return `HTTP ${res.status}`
+    return "Translation failed"
+  }
+
+  async function runJob(job) {
+    translations.set(job.key, { status: "translating", source: job.source, target: job.target })
+    pruneTranslations()
+    changed.Fire()
+
+    try {
+      const res = await Server.RpcAsync("reasoning-translate", "translate", { text: job.source, target: job.target })
+      const json = res && res.json
+      const unwrapped = json && typeof json === "object" && json.output && typeof json.output === "object" ? json.output : json
+      if (res && res.ok && unwrapped && typeof unwrapped.text === "string") {
+        translations.set(job.key, {
+          status: "done",
+          source: job.source,
+          target: job.target,
+          text: unwrapped.text,
+        })
+      } else {
+        translations.set(job.key, {
+          status: "error",
+          source: job.source,
+          target: job.target,
+          error: responseError(res),
+        })
+      }
+    } catch (error) {
+      translations.set(job.key, { status: "error", source: job.source, target: job.target, error: reason(error) })
+    }
+
+    pruneTranslations()
+    changed.Fire()
+  }
+
+  function scheduleTranslation(segmentId, sessionId, key, source, target, immediate, force) {
+    const existing = translations.get(key)
+    if (existing && (existing.status === "done" || existing.status === "translating")) return
+    if (existing && existing.status === "error" && !force) return
+    if (queuedKeys.has(key) || runningKeys.has(key)) return
+
+    const current = timers.get(segmentId)
+    if (current) {
+      if (!immediate && current.key === key) return
+      cancelHandle(current.handle)
+      timers.delete(segmentId)
+    }
+
+    if (immediate) {
+      enqueue({ key, source, target })
+      return
+    }
+
+    const handle = task.delay(DEBOUNCE / 1000, () => {
+      const active = timers.get(segmentId)
+      if (active && active.key !== key) return
+      timers.delete(segmentId)
+      if (autoKeys.get(segmentId) !== key) return
+      if (!getPrefs().auto || getPrefs().target !== target) return
+      enqueue({ key, source, target })
+    })
+    timers.set(segmentId, { key, handle, sessionId })
+  }
+
+  function toggleCollapsed(segmentId) {
+    if (collapsed.has(segmentId)) collapsed.delete(segmentId)
+    else collapsed.add(segmentId)
+    changed.Fire()
+  }
+
+  function toggleCollapseAll(sessionId) {
+    const state = getState(sessionId)
+    const segments = state.segmentsCache || buildSegments(sessionId)
+    if (!segments.length) return
+    const allCollapsed = segments.every((segment) => collapsed.has(segment.id))
+    if (allCollapsed) {
+      for (const segment of segments) collapsed.delete(segment.id)
+    } else {
+      for (const segment of segments) collapsed.add(segment.id)
+    }
+    changed.Fire()
+  }
+
+  function translateAll(sessionId) {
+    const target = getPrefs().target
+    for (const segment of buildSegments(sessionId)) {
+      const source = segment.trimmed
+      if (!source) continue
+      const key = contentKey(source, target)
+      scheduleTranslation(segment.id, sessionId, key, source, target, true, true)
+    }
+  }
+
+  function retrySegment(sessionId, segment) {
+    const source = segment.trimmed
+    if (!source) return
+    const target = getPrefs().target
+    const key = contentKey(source, target)
+    scheduleTranslation(segment.id, sessionId, key, source, target, true, true)
+  }
+
+  // Events -----------------------------------------------------------------
+
+  Server.OnEvent("session.reasoning").Connect((event) => {
+    if (!event || !event.data) return
+    const data = event.data
+    const sessionId = data.sessionID
+    if (typeof sessionId !== "string") return
+    const state = states.get(sessionId)
+    if (!state) return
+    const messageID = data.assistantMessageID
+    if (typeof messageID !== "string") return
+    const ordinal = typeof data.ordinal === "number" ? data.ordinal : 0
+    const key = liveKey(messageID, ordinal)
+    let live = state.live.get(key)
+
+    if (event.type === "session.reasoning.started") {
+      if (!live) {
+        state.live.set(key, {
+          messageID,
+          ordinal,
+          text: "",
+          created: typeof event.created === "number" ? event.created : Date.now(),
+          ended: false,
+        })
+      }
+      return
+    }
+
+    if (event.type === "session.reasoning.delta") {
+      if (!live) {
+        live = {
+          messageID,
+          ordinal,
+          text: "",
+          created: typeof event.created === "number" ? event.created : Date.now(),
+          ended: false,
+        }
+        state.live.set(key, live)
+      }
+      if (typeof data.delta === "string" && data.delta) {
+        live.text += data.delta
+        requestRedraw()
+      }
+      return
+    }
+
+    if (event.type === "session.reasoning.ended") {
+      if (!live) {
+        live = {
+          messageID,
+          ordinal,
+          text: "",
+          created: typeof event.created === "number" ? event.created : Date.now(),
+          ended: false,
+        }
+        state.live.set(key, live)
+      }
+      if (typeof data.text === "string") live.text = data.text
+      live.ended = true
+      requestRedraw()
+      scheduleRefresh(sessionId, 250)
+    }
+  })
+
+  Server.OnEvent("session.message.content.updated").Connect((event) => {
+    if (!event || !event.data) return
+    const data = event.data
+    const sessionId = data.sessionID
+    if (typeof sessionId !== "string") return
+    const state = states.get(sessionId)
+    if (!state) return
+    if (typeof data.messageID === "string" && Array.isArray(data.content)) {
+      const message = state.messages.find((item) => item.id === data.messageID)
+      if (message) {
+        message.content = data.content
+        requestRedraw()
+        return
+      }
+    }
+    scheduleRefresh(sessionId, 200)
+  })
+
+  Server.OnEvent("session.revert").Connect((event) => {
+    if (!event || !event.data) return
+    const data = event.data
+    const sessionId = data.sessionID
+    if (typeof sessionId !== "string") return
+    const state = states.get(sessionId)
+    if (!state) return
+    if (event.type === "session.revert.staged") {
+      const revert = data.revert
+      state.revertMessageID = revert && typeof revert.messageID === "string" ? revert.messageID : undefined
+      changed.Fire()
+    } else if (event.type === "session.revert.cleared") {
+      state.revertMessageID = undefined
+      changed.Fire()
+    } else if (event.type === "session.revert.committed") {
+      state.revertMessageID = undefined
+      changed.Fire()
+      scheduleRefresh(sessionId, 100)
+    }
+  })
+
+  Server.OnEvent("session.deleted").Connect((event) => {
+    if (!event || !event.data) return
+    const data = event.data
+    const sessionId = data.sessionID || data.id
+    if (typeof sessionId !== "string") return
+    const state = states.get(sessionId)
+    if (!state) return
+    cancelSessionTimers(sessionId)
+    cancelHandle(state.refreshTimer)
+    state.refreshTimer = null
+    cancelHandle(state.scroll.targetTimer)
+    state.scroll.targetTimer = null
+    states.delete(sessionId)
+    changed.Fire()
+  })
+
+  Sessions.Changed.Connect((session) => {
+    if (!session || typeof session.id !== "string") return
+    const state = states.get(session.id)
+    if (!state) return
+    if (session.messagesVersion !== undefined && session.messagesVersion !== state.lastMessagesVersion) {
+      state.lastMessagesVersion = session.messagesVersion
+      // While a turn streams, reasoning events keep blocks current; refresh once it settles.
+      if (!session.busy) scheduleRefresh(session.id, 350)
+    }
+  })
+
+  I18n.Changed.Connect(() => changed.Fire())
+
+  // Panel ------------------------------------------------------------------
+
+  function renderPanel(view, props) {
+    const sessionId = props.sessionId
+    const session = Sessions.Get(sessionId)
+    const panelState = props.placement === "mobile" ? (props.active ? "visible" : "closed") : Layout.PanelState("translate", sessionId)
+    const visible = !!props.active && panelState === "visible"
+    const messagesVersion = session ? session.messagesVersion : undefined
+    const busy = !!(session && session.busy)
+    const localeId = I18n.Locale().id
+    const panelHeight = typeof props.height === "number" && isFinite(props.height) ? props.height : 0
+
+    ensureLoaded(sessionId, messagesVersion, busy)
+
+    const prefs = getPrefs()
+    const target = prefs.target
+    const state = getState(sessionId)
+    const sc = state.scroll
+    const contentVersion = changed.Version()
+    let segments = state.segmentsCache
+    if (!segments || state.segmentsVersion !== contentVersion) {
+      segments = buildSegments(sessionId)
+      state.segmentsCache = segments
+      state.segmentsVersion = contentVersion
+    }
+    sc.count = segments.length
+
+    const layoutKey = `${segments.length}:${collapsed.size}:${target}:${localeId}`
+    if (layoutKey !== sc.layoutKey) {
+      sc.layoutKey = layoutKey
+      sc.known = false
+    }
+
+    // Update what each segment currently wants, and schedule auto translations.
+    const autoVersion = `${contentVersion}|${prefsStore.Version()}|${visible ? 1 : 0}|${localeId}`
+    if (state.autoVersion !== autoVersion) {
+      state.autoVersion = autoVersion
+      autoKeys.clear()
+      const limit = Math.max(0, Math.floor(prefs.limit))
+      const start = limit === 0 ? 0 : Math.max(0, segments.length - limit)
+      for (let index = 0; index < segments.length; index++) {
+        const segment = segments[index]
+        if (!segment.trimmed) continue
+        const key = segment.key || segmentKey(segment, target)
+        segment.key = key
+        if (!prefs.auto || !visible || index < start) continue
+        autoKeys.set(segment.id, key)
+        scheduleTranslation(segment.id, sessionId, key, segment.trimmed, target, false, false)
+      }
+    }
+
+    const panelVersion = [
+      contentVersion,
+      scrollCommand.Version(),
+      prefsStore.Version(),
+      localeId,
+      sessionId,
+      props.active,
+      panelState,
+      state.loaded ? 1 : 0,
+      state.loading ? 1 : 0,
+    ].join("|")
+
+    const scrollVersion = [
+      scrolled.Version(),
+      scrollCommand.Version(),
+      contentVersion,
+      prefsStore.Version(),
+      localeId,
+      sessionId,
+      panelHeight,
+      segments.length,
+      sc.dragging ? 1 : 0,
+      sc.detached ? 1 : 0,
+    ].join("|")
+
+    const buildPanel = () => {
+      const currentSegments = segments
+      const currentTarget = target
+      let done = 0
+      for (const segment of currentSegments) {
+        if (!segment.trimmed) continue
+        const entry = translations.get(segment.key || segmentKey(segment, currentTarget))
+        if (entry && entry.status === "done") done++
+      }
+
+      const allCollapsed =
+        currentSegments.length > 0 && currentSegments.every((segment) => collapsed.has(segment.id))
+      const header = ui.row(
+        { key: "ott-header", w: "full", h: HEADER_HEIGHT, px: 12, gap: 8, align: "center" },
+        [
+          ui.text(I18n.T("panel.title"), { weight: "semibold" }),
+          ui.text(I18n.T("panel.count", { done, total: currentSegments.length }), { size: 12, color: "text-weak" }),
+          ui.spacer({}),
+          ui.button({
+            text: I18n.T(allCollapsed ? "panel.expandAll" : "panel.collapseAll"),
+            variant: "ghost-muted",
+            size: "small",
+            disabled: currentSegments.length === 0,
+            onPress: view.Handler(() => toggleCollapseAll(sessionId)),
+          }),
+          ui.button({
+            text: I18n.T("panel.all"),
+            variant: "ghost-muted",
+            size: "small",
+            disabled: currentSegments.length === 0,
+            onPress: view.Handler(() => translateAll(sessionId)),
+          }),
+        ],
+      )
+
+      let body
+      if (!state.loaded && state.loading) {
+        body = ui.col({ key: "ott-loading", w: "full", py: 24, align: "center", gap: 8 }, [
+          ui.loader({ size: 16 }),
+          ui.text(I18n.T("panel.loading"), { size: 12, color: "text-weak" }),
+        ])
+      } else if (!state.loaded && state.error) {
+        body = ui.col({ key: "ott-error", w: "full", py: 24, px: 12, align: "center", gap: 8 }, [
+          ui.text(I18n.T("panel.loadError", { error: state.error }), { size: 12, color: "status-danger", textAlign: "center" }),
+          ui.button({
+            text: I18n.T("block.retry"),
+            variant: "outline",
+            size: "small",
+            onPress: view.Handler(() => {
+              task.spawn(() => loadSession(sessionId))
+            }),
+          }),
+        ])
+      } else if (currentSegments.length === 0) {
+        body = ui.col({ key: "ott-empty", w: "full", py: 24, align: "center" }, [
+          ui.text(I18n.T("panel.empty"), { color: "text-weak", textAlign: "center" }),
+        ])
+      } else {
+        const listProps = {
+          key: `ott-list:${sessionId}`,
+          w: "full",
+          scrollY: false,
+          count: currentSegments.length,
+          estimatedRowHeight: ROW_ESTIMATE,
+          version: `${localeId}|${currentTarget}|${changed.Version()}`,
+          gap: ROW_GAP,
+          rowKey: (index) => currentSegments[index].id,
+          onVisibleRows: view.Handler((event) => {
+            if (typeof event.first === "number" && typeof event.last === "number") {
+              state.visibleRows.first = event.first
+              state.visibleRows.last = event.last
+              state.visibleRows.known = true
+            }
+          }),
+          renderRow: (index) => {
+            const segment = currentSegments[index]
+            if (!segment) return ui.box({})
+            const key = segment.key || (segment.trimmed ? segmentKey(segment, currentTarget) : "")
+            const entry = key ? translations.get(key) : undefined
+            return renderBlock(view, {
+              segment,
+              index,
+              entry,
+              folded: collapsed.has(segment.id),
+              onToggle: () => toggleCollapsed(segment.id),
+              onTranslate: () => retrySegment(sessionId, segment),
+            })
+          },
+        }
+        if (sc.targetIndex !== null) listProps.scrollToIndex = sc.targetIndex
+        body = ui.virtualList(listProps)
+      }
+
+      const scroller = ui.col(
+        {
+          key: "ott-scroller",
+          w: "full",
+          grow: 1,
+          minH: 0,
+          scrollY: true,
+          stickBottom: !sc.detached,
+          px: 12,
+          py: 10,
+          onScroll: view.Handler((event) => {
+            const current = getState(sessionId).scroll
+            if (typeof event.maxY === "number" && isFinite(event.maxY)) {
+              current.maxY = Math.max(0, event.maxY)
+              current.known = true
+            }
+            if (typeof event.y === "number" && isFinite(event.y)) current.y = Math.max(0, event.y)
+            else if (typeof event.fy === "number" && current.maxY > 0) current.y = clamp(event.fy, 0, 1) * current.maxY
+            const pinned = current.maxY <= 0 || current.maxY - current.y <= FOLLOW_SLACK
+            if (!current.dragging) {
+              // Re-attach bottom following once the reader returns to the end. Detaching
+              // upward is left to the native stick-bottom latch (or to a scrollbar drag).
+              if (current.detached && pinned) {
+                current.detached = false
+                scrollCommand.Fire()
+              } else if (!current.detached && !pinned) {
+                current.detached = true
+                scrollCommand.Fire()
+              }
+              if (current.targetIndex !== null) scheduleScrollTargetClear(sessionId, 140)
+            }
+            scrolled.Fire()
+          }),
+        },
+        [body],
+      )
+
+      return ui.col({ key: "ott-panel", w: "full", h: "full", fill: "bg-base" }, [
+        header,
+        ui.divider({}),
+        scroller,
+      ])
+    }
+
+    return ui.box({ key: "ott-root", w: "full", h: "full", fill: "bg-base" }, [
+      view.Memo("panel", panelVersion, buildPanel),
+      view.Memo("scrollbar", scrollVersion, () => renderScrollbar(view, sessionId, panelHeight, segments, target)),
+    ])
+  }
+
+  function renderScrollbar(view, sessionId, panelHeight, segments, target) {
+    if (segments.length === 0) return null
+    const state = getState(sessionId)
+    const sc = state.scroll
+    const metrics = scrollMetrics(state, panelHeight, segments, target)
+    if (metrics.maxY < 1) return null
+
+    const onDrag = view.Handler((event) => {
+      if (!event || typeof event.phase !== "string") return
+      const currentState = getState(sessionId)
+      const current = currentState.scroll
+      const cur = scrollMetrics(currentState, panelHeight, segments, target)
+      const rawY = typeof event.y === "number" && isFinite(event.y) ? event.y : undefined
+      const localY =
+        rawY !== undefined && rawY >= -24 && rawY <= cur.trackH + 24
+          ? clamp(rawY, 0, cur.trackH)
+          : typeof event.fy === "number" && isFinite(event.fy)
+            ? clamp(event.fy, 0, 1) * cur.trackH
+            : 0
+
+      if (event.phase === "down") {
+        current.dragging = true
+        if (!current.detached) current.detached = true
+        const thumbTopNow = (cur.trackH - cur.thumbH) * cur.frac
+        if (localY >= thumbTopNow && localY <= thumbTopNow + cur.thumbH) {
+          current.grabOffset = localY - thumbTopNow
+          current.dragFrac = cur.frac
+        } else {
+          current.grabOffset = cur.thumbH / 2
+          current.dragFrac = clamp((localY - current.grabOffset) / cur.maxTop, 0, 1)
+        }
+        cancelHandle(current.targetTimer)
+        current.targetTimer = null
+        const frac = current.dragFrac
+        const direction = frac > cur.frac ? 1 : frac < cur.frac ? -1 : 0
+        scrollCommand.Fire()
+        if (direction !== 0 || current.targetIndex === null) applyScrollDrag(sessionId, frac, direction, target)
+        return
+      }
+
+      if (event.phase === "move") {
+        if (!current.dragging) return
+        const prev = clamp(current.dragFrac, 0, 1)
+        const next = clamp((localY - current.grabOffset) / cur.maxTop, 0, 1)
+        current.dragFrac = next
+        const direction = next > prev ? 1 : next < prev ? -1 : 0
+        if (direction !== 0) applyScrollDrag(sessionId, next, direction, target)
+        else scrolled.Fire()
+        return
+      }
+
+      if (event.phase === "up") {
+        if (!current.dragging) return
+        current.dragging = false
+        const atBottom = current.dragFrac >= 0.995
+        if (atBottom && current.detached) {
+          current.detached = false
+          scrollCommand.Fire()
+        } else if (!atBottom && !current.detached) {
+          current.detached = true
+          scrollCommand.Fire()
+        }
+        scheduleScrollTargetClear(sessionId, 160)
+        scrolled.Fire()
+      }
+    })
+
+    const frac = sc.dragging ? clamp(sc.dragFrac, 0, 1) : metrics.frac
+    const thumbTop = (metrics.trackH - metrics.thumbH) * frac
+
+    return ui.box(
+      {
+        key: "ott-scrollbar",
+        w: SCROLLBAR_WIDTH,
+        h: metrics.trackH,
+        pin: { right: 3, top: LIST_TOP + 8 },
+        radius: SCROLLBAR_WIDTH / 2,
+        fill: sc.dragging ? "surface-press" : "surface-2",
+        hover: "surface-hover",
+        raise: true,
+        onDrag,
+      },
+      [
+        ui.box({
+          key: "ott-scroll-thumb",
+          w: SCROLLBAR_THUMB_WIDTH,
+          h: metrics.thumbH,
+          pin: { left: 2, top: thumbTop },
+          radius: SCROLLBAR_THUMB_WIDTH / 2,
+          fill: sc.dragging ? "text-weak" : "border-strong",
+          hover: "text-weak",
+          disabled: true,
+        }),
+      ],
+    )
+  }
+
+  function renderBlock(view, props) {
+    const { segment, index, entry, folded, onToggle, onTranslate } = props
+    const entryStatus = entry ? entry.status : undefined
+
+    const metaChildren = [
+      ui.iconButton({
+        icon: folded ? "chevron-right" : "chevron-down",
+        label: I18n.T(folded ? "block.expand" : "block.collapse"),
+        variant: "ghost-muted",
+        size: "small",
+        expanded: !folded,
+        onPress: view.Handler(onToggle),
+      }),
+      ui.text(index + 1, { size: 11, color: "text-weak", weight: "semibold" }),
+      ui.text(clock(segment.created), { size: 11, color: "text-weak" }),
+      ui.spacer({}),
+    ]
+
+    if (!entry) {
+      metaChildren.push(
+        ui.button({
+          text: I18n.T("block.translate"),
+          variant: "ghost-muted",
+          size: "small",
+          onPress: view.Handler(onTranslate),
+        }),
+      )
+    } else if (entryStatus === "error") {
+      metaChildren.push(
+        ui.button({
+          text: I18n.T("block.retry"),
+          variant: "ghost-muted",
+          size: "small",
+          onPress: view.Handler(onTranslate),
+        }),
+      )
+    }
+
+    const content = []
+    if (!folded) {
+      if (entryStatus === "error") {
+        content.push(
+          ui.text(entry.error || I18n.T("block.failed"), { size: 12, color: "status-danger" }),
+        )
+      }
+      if (entry && entry.status === "done" && typeof entry.text === "string") {
+        content.push(ui.markdown({ source: entry.text, size: "small", selectable: true }))
+      }
+      if (entryStatus === "translating") {
+        content.push(
+          ui.row({ gap: 6, align: "center" }, [
+            ui.loader({ size: 14 }),
+            ui.text(I18n.T("block.translating"), { size: 12, color: "text-weak" }),
+          ]),
+        )
+      }
+    }
+
+    return ui.row({ w: "full", gap: 10 }, [
+      ui.box({ w: 2, fill: "border-base" }),
+      ui.col({ grow: 1, minW: 0, gap: 4 }, [
+        ui.row({ w: "full", gap: 6, align: "center" }, metaChildren),
+        content.length ? ui.col({ w: "full", gap: 4 }, content) : null,
+      ]),
+    ].filter(Boolean))
+  }
+
+  // Settings ---------------------------------------------------------------
+
+  function renderSettings(view) {
+    const version = `${changed.Version()}|${prefsStore.Version()}|${I18n.Locale().id}`
+    return view.Memo("settings", version, () => {
+      const prefs = getPrefs()
+      return ui.col({ w: "full", gap: 16, pb: 24 }, [
+        ui.settingsList({ title: I18n.T("settings.section") }, [
+          ui.settingsRow(
+            {
+              id: "reasoning-translate.target",
+              title: I18n.T("settings.target"),
+              description: I18n.T("settings.target.description"),
+            },
+            ui.select({
+              value: prefs.target,
+              options: TARGETS,
+              onChange: view.Handler((event) => {
+                if (typeof event.value === "string" && event.value) updatePrefs({ target: event.value })
+              }),
+            }),
+          ),
+          ui.settingsRow(
+            {
+              id: "reasoning-translate.auto",
+              title: I18n.T("settings.auto"),
+              description: I18n.T("settings.auto.description"),
+            },
+            ui.switch({
+              checked: prefs.auto,
+              onChange: view.Handler((event) => {
+                updatePrefs({ auto: !!event.checked })
+              }),
+            }),
+          ),
+          ui.settingsRow(
+            {
+              id: "reasoning-translate.limit",
+              title: I18n.T("settings.limit"),
+              description: I18n.T("settings.limit.description"),
+            },
+            ui.select({
+              value: String(prefs.limit),
+              options: LIMITS,
+              onChange: view.Handler((event) => {
+                if (typeof event.value !== "string") return
+                const value = Number(event.value)
+                if (isFinite(value)) updatePrefs({ limit: Math.max(0, Math.floor(value)) })
+              }),
+            }),
+          ),
+        ]),
+      ])
+    })
+  }
+
+  // Contributions ----------------------------------------------------------
+
+  ctx.AddPanel({
+    id: "translate",
+    title: I18n.T("panel.title"),
+    description: I18n.T("panel.description"),
+    order: 60,
+    width: 440,
+    launcher: true,
+    fallback: true,
+    mobile: {
+      title: I18n.T("panel.title"),
+      order: 60,
+      kind: "menu",
+    },
+    onClose: (props) => {
+      const state = props && props.sessionId ? states.get(props.sessionId) : undefined
+      if (state) {
+        cancelSessionTimers(props.sessionId)
+        cancelHandle(state.scroll.targetTimer)
+        state.scroll.targetTimer = null
+        state.scroll.dragging = false
+      }
+      autoKeys.clear()
+      changed.Fire()
+    },
+    render: renderPanel,
+  })
+
+  ctx.AddCommand({
+    id: "toggle",
+    title: I18n.T("command.toggle"),
+    bind: "mod+alt+t",
+    requiresSession: true,
+    enabled: () => !!Sessions.Routed(),
+    run: () => {
+      const session = Sessions.Routed()
+      if (!session) return false
+      Layout.TogglePanel("translate", { sessionId: session.id })
+      return true
+    },
+  })
+
+  ctx.AddSettingsPage({
+    id: "reasoning-translate",
+    title: I18n.T("settings.title"),
+    description: I18n.T("settings.description"),
+    entries: [
+      {
+        id: "reasoning-translate.target",
+        title: I18n.T("settings.target"),
+        description: I18n.T("settings.target.description"),
+      },
+      {
+        id: "reasoning-translate.auto",
+        title: I18n.T("settings.auto"),
+        description: I18n.T("settings.auto.description"),
+      },
+      {
+        id: "reasoning-translate.limit",
+        title: I18n.T("settings.limit"),
+        description: I18n.T("settings.limit.description"),
+      },
+    ],
+    render: renderSettings,
+  })
+})

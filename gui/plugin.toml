@@ -1,0 +1,33 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "reasoning-translate"
+name = "Reasoning translation"
+version = "0.1.0"
+contract = "1.22"
+entry = "init.js"
+description = "Translate each reasoning (thinking) block of an OpenCode session in a Desktop side panel."
+capabilities = ["server-rpc"]
+authors = ["XH-Jie666"]
+homepage = "https://github.com/XH-Jie666/opencode-reasoning-translate"
+license = "MIT"
+
+[[stores]]
+name = "prefs"
+scope = "global"
+
+[[settings_search]]
+id = "reasoning-translate.target"
+page = "reasoning-translate"
+title = "Target language"
+description = "The language the translator turns thinking into."
+
+[[settings_search]]
+id = "reasoning-translate.auto"
+page = "reasoning-translate"
+title = "Translate automatically"
+description = "Translate new thinking blocks while the panel is open."
+
+[[settings_search]]
+id = "reasoning-translate.limit"
+page = "reasoning-translate"
+title = "Recent blocks"
+description = "How many of the newest thinking blocks to translate automatically. 0 translates all of them."
