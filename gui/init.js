@@ -3,9 +3,12 @@ const ui = require("@opencode/ui")
 
 const DEBOUNCE = 600
 const PARALLEL = 2
-const CACHE_MAX = 1000
-const PAGE_LIMIT = 200
-const MAX_PAGES = 100
+const CACHE_MAX = 400
+const CACHE_MAX_CHARS = 2000000
+// Keep each page small: messages can contain large tool results (base64 images),
+// and the GUI plugin runs in a VM with a fixed 64 MiB heap.
+const PAGE_LIMIT = 5
+const MAX_PAGES = 2000
 
 const HEADER_HEIGHT = 40
 const LIST_TOP = HEADER_HEIGHT + 1
@@ -41,6 +44,47 @@ function contentKey(source, target) {
 
 function segmentKey(segment, target) {
   return `${target}\u0000${segment.trimmed}`
+}
+
+/** Keep only the reasoning text of an assistant message; drop tool results and other parts. */
+function reasoningParts(content) {
+  const parts = []
+  if (!Array.isArray(content)) return parts
+  for (const part of content) {
+    if (!part || part.type !== "reasoning") continue
+    const text = typeof part.text === "string" ? part.text : ""
+    if (!text.trim()) continue
+    const kept = { type: "reasoning", text }
+    if (part.time && typeof part.time.created === "number") kept.time = { created: part.time.created }
+    parts.push(kept)
+  }
+  return parts
+}
+
+function compactMessage(raw) {
+  if (!raw || typeof raw !== "object" || raw.type !== "assistant" || typeof raw.id !== "string") return null
+  const message = {
+    id: raw.id,
+    type: "assistant",
+    content: reasoningParts(raw.content),
+  }
+  if (raw.time && typeof raw.time.created === "number") message.time = { created: raw.time.created }
+  return message
+}
+
+function sameReasoning(left, right) {
+  const a = Array.isArray(left) ? left : []
+  const b = Array.isArray(right) ? right : []
+  if (a.length !== b.length) return false
+  for (let index = 0; index < a.length; index++) {
+    const x = a[index]
+    const y = b[index]
+    if (!x || !y || x.type !== y.type || x.text !== y.text) return false
+    const xt = x.time && typeof x.time.created === "number" ? x.time.created : undefined
+    const yt = y.time && typeof y.time.created === "number" ? y.time.created : undefined
+    if (xt !== yt) return false
+  }
+  return true
 }
 
 function clock(created) {
@@ -118,16 +162,35 @@ module.exports = plugin.defineWindow((ctx) => {
 
   /** Translation results shared by every panel in this window, keyed by target + source text. */
   const translations = new Map()
+  let cacheChars = 0
   const queue = []
   const queuedKeys = new Set()
   const runningKeys = new Set()
   let running = 0
 
+  function cacheCost(key, entry) {
+    let cost = key.length
+    if (entry) {
+      if (typeof entry.source === "string") cost += entry.source.length
+      if (typeof entry.text === "string") cost += entry.text.length
+      if (typeof entry.error === "string") cost += entry.error.length
+    }
+    return cost
+  }
+
+  function setTranslation(key, entry) {
+    const old = translations.get(key)
+    if (old) cacheChars -= cacheCost(key, old)
+    translations.set(key, entry)
+    cacheChars += cacheCost(key, entry)
+    pruneTranslations()
+  }
+
   /** Per-segment debounce timers and the auto-translate keys for the visible panel. */
   const timers = new Map()
   const autoKeys = new Map()
 
-  /** Message state per session. */
+  /** Message state per session. Only compact assistant reasoning is kept. */
   const states = new Map()
 
   /** Blocks the user folded, kept for the lifetime of the window. */
@@ -142,15 +205,24 @@ module.exports = plugin.defineWindow((ctx) => {
         loaded: false,
         error: "",
         messages: [],
+        messageIndex: new Map(),
+        nextCursor: null,
         revertMessageID: undefined,
         live: new Map(),
         attempt: 0,
+        pendingPath: null,
+        pagesLoaded: 0,
+        load: null,
         reloadQueued: false,
+        reloadFullQueued: false,
         refreshTimer: null,
+        refreshFull: false,
+        refreshWhenIdle: false,
         lastMessagesVersion: undefined,
-        trimCache: new Map(),
+        revision: 0,
         segmentsCache: null,
         segmentsVersion: -1,
+        segmentsRevision: -1,
         autoVersion: "",
         visibleRows: { first: 0, last: 0, known: false },
         scroll: {
@@ -173,106 +245,253 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function pruneTranslations() {
-    if (translations.size <= CACHE_MAX) return
+    if (translations.size <= CACHE_MAX && cacheChars <= CACHE_MAX_CHARS) return
     for (const [key, entry] of translations) {
-      if (translations.size <= CACHE_MAX) break
+      if (translations.size <= CACHE_MAX && cacheChars <= CACHE_MAX_CHARS) break
       if (entry.status === "translating" || runningKeys.has(key) || queuedKeys.has(key)) continue
       translations.delete(key)
+      cacheChars -= cacheCost(key, entry)
+    }
+    if (cacheChars < 0) cacheChars = 0
+  }
+
+  function messageBase(sessionId) {
+    return `/api/session/${Server.EncodeUri(sessionId)}/message`
+  }
+
+  function messagePath(sessionId, cursor) {
+    const base = messageBase(sessionId)
+    // Cursor pages omit `order`; the cursor carries it.
+    if (cursor) return `${base}?type=assistant&limit=${PAGE_LIMIT}&cursor=${Server.EncodeUri(cursor)}`
+    return `${base}?type=assistant&order=asc&limit=${PAGE_LIMIT}`
+  }
+
+  function invalidateSessionMessages(sessionId) {
+    try {
+      Server.Invalidate(messageBase(sessionId))
+    } catch {}
+  }
+
+  /** Drop a processed page's cached answer after the current render slice. */
+  function releasePage(path) {
+    if (!path) return
+    const run = () => {
+      try {
+        Server.Invalidate(path)
+      } catch {}
+    }
+    try {
+      task.defer(run)
+    } catch {
+      run()
     }
   }
 
-  async function fetchAllMessages(sessionId) {
-    const base = `/api/session/${Server.EncodeUri(sessionId)}/message`
-    let path = `${base}?order=asc&limit=${PAGE_LIMIT}`
-    const messages = []
-    const seen = new Set()
+  /** Apply one compact message to the session state, returning whether anything changed. */
+  function applyMessage(state, raw) {
+    const message = compactMessage(raw)
+    if (!message) return false
+    const load = state.load
+    if (load && load.reset && !load.seen.has(message.id)) {
+      load.seen.add(message.id)
+      load.order.push(message.id)
+    }
+    const existing = state.messageIndex.get(message.id)
+    if (!existing) {
+      state.messages.push(message)
+      state.messageIndex.set(message.id, message)
+      return true
+    }
+    const oldCreated = existing.time && typeof existing.time.created === "number" ? existing.time.created : undefined
+    const newCreated = message.time ? message.time.created : undefined
+    if (oldCreated === newCreated && sameReasoning(existing.content, message.content)) return false
+    existing.time = message.time
+    existing.content = message.content
+    return true
+  }
 
-    for (let page = 0; page < MAX_PAGES; page++) {
-      const res = await Server.RequestAsync("GET", path)
-      if (!res || !res.ok) {
-        return { ok: false, error: (res && (res.error || (res.status ? `HTTP ${res.status}` : ""))) || "Request failed" }
+  /** Parse one page of split items, keeping only compact reasoning messages. */
+  function applyPage(state, res) {
+    let count = 0
+    let changedAny = false
+    if (Array.isArray(res.items)) {
+      count = res.items.length
+      for (const item of res.items) {
+        if (!item || typeof item.text !== "string") continue
+        let raw
+        try {
+          raw = JSON.parse(item.text)
+        } catch {
+          continue
+        }
+        if (applyMessage(state, raw)) changedAny = true
+        raw = null
       }
+    } else {
+      // Fallback for hosts that do not split list answers.
       const json = res.json
       const data = Array.isArray(json && json.data) ? json.data : Array.isArray(json) ? json : []
-      let added = 0
-      for (const message of data) {
-        if (!message || typeof message.id !== "string" || seen.has(message.id)) continue
-        seen.add(message.id)
-        messages.push(message)
-        added++
+      count = data.length
+      for (const raw of data) {
+        if (applyMessage(state, raw)) changedAny = true
       }
-      const next = json && json.cursor && json.cursor.next
-      if (!next || added === 0) break
-      path = `${base}?limit=${PAGE_LIMIT}&cursor=${Server.EncodeUri(next)}`
     }
-
-    return { ok: true, messages }
+    const json = res.json && typeof res.json === "object" ? res.json : null
+    const cursor = json && json.cursor && typeof json.cursor === "object" ? json.cursor : null
+    const next = cursor && typeof cursor.next === "string" && cursor.next ? cursor.next : null
+    if (changedAny) {
+      state.revision++
+      state.segmentsCache = null
+    }
+    return { count, next }
   }
 
-  async function loadSession(sessionId) {
-    const state = getState(sessionId)
-    if (state.loading) {
-      state.reloadQueued = true
-      return
+  /** Finish a full refresh: drop messages that no longer exist and restore API order. */
+  function finalizeLoad(state) {
+    const load = state.load
+    state.load = null
+    if (!load || !load.reset) return
+    for (const message of state.messages) {
+      if (!load.seen.has(message.id)) state.messageIndex.delete(message.id)
     }
-
-    state.loading = true
-    const attempt = ++state.attempt
-    if (!state.loaded) state.error = ""
-    changed.Fire()
-
-    try {
-      const [messagesResult, sessionResult] = await Promise.all([
-        fetchAllMessages(sessionId),
-        Server.RequestAsync("GET", `/api/session/${Server.EncodeUri(sessionId)}`).catch(() => null),
-      ])
-      if (attempt !== state.attempt) return
-      if (!messagesResult.ok) throw new Error(messagesResult.error)
-
-      state.messages = messagesResult.messages
-      state.trimCache.clear()
-      if (sessionResult && sessionResult.ok && sessionResult.json && sessionResult.json.data) {
-        const revert = sessionResult.json.data.revert
-        state.revertMessageID = revert && typeof revert.messageID === "string" ? revert.messageID : undefined
-      }
-      state.error = ""
-      state.loaded = true
-
-      // Drop folded live blocks once the durable message list contains them.
-      for (const [key, live] of state.live) {
-        if (!live.ended) continue
-        const message = state.messages.find((item) => item.id === live.messageID)
-        if (!message) continue
-        const parts = (Array.isArray(message.content) ? message.content : []).filter(
-          (part) => part && part.type === "reasoning" && typeof part.text === "string" && part.text.trim(),
-        )
-        const liveText = live.text.trim()
-        const found = parts.some((part) => {
-          const text = part.text.trim()
-          return text === liveText || text.startsWith(liveText) || liveText.startsWith(text)
-        })
-        if (found) state.live.delete(key)
-      }
-    } catch (error) {
-      if (attempt === state.attempt) state.error = reason(error)
-    } finally {
-      if (attempt === state.attempt) {
-        state.loading = false
-        changed.Fire()
-        if (state.reloadQueued) {
-          state.reloadQueued = false
-          scheduleRefresh(sessionId, 80)
+    const ordered = []
+    for (const id of load.order) {
+      const message = state.messageIndex.get(id)
+      if (message) ordered.push(message)
+    }
+    const previous = state.messages
+    let orderChanged = ordered.length !== previous.length
+    if (!orderChanged) {
+      for (let index = 0; index < ordered.length; index++) {
+        if (ordered[index] !== previous[index]) {
+          orderChanged = true
+          break
         }
       }
     }
+    if (orderChanged) {
+      state.messages = ordered
+      state.revision++
+      state.segmentsCache = null
+    }
   }
 
-  function scheduleRefresh(sessionId, delayMs) {
+  function dropSettledLive(state) {
+    for (const [key, live] of state.live) {
+      if (!live.ended) continue
+      const message = state.messageIndex.get(live.messageID)
+      if (!message) continue
+      const liveText = live.text.trim()
+      const found = (Array.isArray(message.content) ? message.content : []).some((part) => {
+        if (!part || part.type !== "reasoning" || typeof part.text !== "string") return false
+        const text = part.text.trim()
+        return text === liveText || text.startsWith(liveText)
+      })
+      if (found) state.live.delete(key)
+    }
+  }
+
+  function beginLoad(sessionId, full) {
     const state = getState(sessionId)
+    if (state.loading || state.pendingPath) {
+      state.reloadQueued = true
+      if (full) state.reloadFullQueued = true
+      requestRedraw()
+      return
+    }
+
+    // Refresh when already loaded; resume an interrupted first load from its cursor.
+    const reset = !!full || state.loaded || state.messages.length === 0
+    state.attempt++
+    const attempt = state.attempt
+    state.loading = true
+    state.error = ""
+    state.pagesLoaded = 0
+    state.load = reset ? { reset: true, seen: new Set(), order: [] } : { reset: false, seen: null, order: null }
+    if (reset) {
+      state.nextCursor = null
+      invalidateSessionMessages(sessionId)
+    }
+    state.pendingPath = messagePath(sessionId, reset ? null : state.nextCursor)
+
+    task.spawn(async () => {
+      try {
+        const sessionResult = await Server.RequestAsync("GET", `/api/session/${Server.EncodeUri(sessionId)}`)
+        if (attempt !== state.attempt) return
+        if (sessionResult && sessionResult.ok && sessionResult.json && sessionResult.json.data) {
+          const revert = sessionResult.json.data.revert
+          const next = revert && typeof revert.messageID === "string" ? revert.messageID : undefined
+          if (next !== state.revertMessageID) {
+            state.revertMessageID = next
+            state.revision++
+            requestRedraw()
+          }
+        }
+      } catch {}
+    })
+
+    requestRedraw()
+  }
+
+  /** Drive the paginated Server.Resource reads during render, one small page at a time. */
+  function pumpLoad(sessionId) {
+    const state = states.get(sessionId)
+    if (!state || !state.pendingPath) return
+    for (let guard = 0; guard < 8 && state.pendingPath; guard++) {
+      const path = state.pendingPath
+      const res = Server.Resource(path, state.attempt, true)
+      if (!res || res.status === "loading") return
+      if (res.status === "error") {
+        state.pendingPath = null
+        state.loading = false
+        state.load = null
+        if (!state.loaded) state.error = res.error || "Request failed"
+        else state.nextCursor = null
+        releasePage(path)
+        return
+      }
+
+      const page = applyPage(state, res)
+      state.pagesLoaded++
+      state.nextCursor = page.count > 0 ? page.next : null
+      releasePage(path)
+
+      const done = page.count === 0 || !page.next || state.pagesLoaded >= MAX_PAGES
+      if (done) {
+        finalizeLoad(state)
+        state.pendingPath = null
+        state.loading = false
+        state.loaded = true
+        state.error = ""
+        dropSettledLive(state)
+        if (state.reloadQueued) {
+          const nextFull = state.reloadFullQueued
+          state.reloadQueued = false
+          state.reloadFullQueued = false
+          scheduleRefresh(sessionId, 80, nextFull)
+        }
+        return
+      }
+      state.pendingPath = messagePath(sessionId, page.next)
+    }
+    if (state.pendingPath) requestRedraw()
+  }
+
+  function loadSession(sessionId, full) {
+    beginLoad(sessionId, !!full)
+  }
+
+  function scheduleRefresh(sessionId, delayMs, full) {
+    const state = getState(sessionId)
+    if (full) state.refreshFull = true
     if (state.refreshTimer) return
     state.refreshTimer = task.delay(Math.max(0.01, delayMs / 1000), () => {
+      const pendingFull = !!state.refreshFull
+      state.refreshFull = false
       state.refreshTimer = null
-      task.spawn(() => loadSession(sessionId))
+      task.spawn(() => {
+        loadSession(sessionId, pendingFull)
+      })
     })
   }
 
@@ -281,12 +500,20 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!state.started) {
       state.started = true
       state.lastMessagesVersion = messagesVersion
-      task.spawn(() => loadSession(sessionId))
+      loadSession(sessionId, true)
       return
     }
     if (messagesVersion !== undefined && messagesVersion !== state.lastMessagesVersion) {
       state.lastMessagesVersion = messagesVersion
-      if (!busy) scheduleRefresh(sessionId, 350)
+      if (!busy) {
+        state.refreshWhenIdle = false
+        scheduleRefresh(sessionId, 350)
+      } else {
+        state.refreshWhenIdle = true
+      }
+    } else if (!busy && state.refreshWhenIdle) {
+      state.refreshWhenIdle = false
+      scheduleRefresh(sessionId, 350)
     }
   }
 
@@ -312,18 +539,13 @@ module.exports = plugin.defineWindow((ctx) => {
         if (!part || part.type !== "reasoning") continue
         const text = typeof part.text === "string" ? part.text : ""
         const segmentId = `${message.id}:${index}`
-        let cached = state.trimCache.get(segmentId)
-        if (!cached || cached.text !== text) {
-          const trimmed = text.trim()
-          cached = { text, trimmed }
-          state.trimCache.set(segmentId, cached)
-        }
-        if (!cached.trimmed) continue
+        const trimmed = text.trim()
+        if (!trimmed) continue
         const created =
           (part.time && typeof part.time.created === "number" && part.time.created) ||
           (message.time && typeof message.time.created === "number" && message.time.created) ||
           0
-        const segment = { id: segmentId, text, trimmed: cached.trimmed, created }
+        const segment = { id: segmentId, text, trimmed, created }
         segments.push(segment)
         messageSegments.push(segment)
       }
@@ -514,8 +736,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function runJob(job) {
-    translations.set(job.key, { status: "translating", source: job.source, target: job.target })
-    pruneTranslations()
+    setTranslation(job.key, { status: "translating", source: job.source, target: job.target })
     changed.Fire()
 
     try {
@@ -523,14 +744,14 @@ module.exports = plugin.defineWindow((ctx) => {
       const json = res && res.json
       const unwrapped = json && typeof json === "object" && json.output && typeof json.output === "object" ? json.output : json
       if (res && res.ok && unwrapped && typeof unwrapped.text === "string") {
-        translations.set(job.key, {
+        setTranslation(job.key, {
           status: "done",
           source: job.source,
           target: job.target,
           text: unwrapped.text,
         })
       } else {
-        translations.set(job.key, {
+        setTranslation(job.key, {
           status: "error",
           source: job.source,
           target: job.target,
@@ -538,10 +759,9 @@ module.exports = plugin.defineWindow((ctx) => {
         })
       }
     } catch (error) {
-      translations.set(job.key, { status: "error", source: job.source, target: job.target, error: reason(error) })
+      setTranslation(job.key, { status: "error", source: job.source, target: job.target, error: reason(error) })
     }
 
-    pruneTranslations()
     changed.Fire()
   }
 
@@ -671,7 +891,9 @@ module.exports = plugin.defineWindow((ctx) => {
       if (typeof data.text === "string") live.text = data.text
       live.ended = true
       requestRedraw()
-      scheduleRefresh(sessionId, 250)
+      const session = Sessions.Get(sessionId)
+      if (session && session.busy) state.refreshWhenIdle = true
+      else scheduleRefresh(sessionId, 250)
     }
   })
 
@@ -682,15 +904,32 @@ module.exports = plugin.defineWindow((ctx) => {
     if (typeof sessionId !== "string") return
     const state = states.get(sessionId)
     if (!state) return
-    if (typeof data.messageID === "string" && Array.isArray(data.content)) {
-      const message = state.messages.find((item) => item.id === data.messageID)
-      if (message) {
-        message.content = data.content
+    const messageID = data.messageID
+    if (typeof messageID !== "string" || !Array.isArray(data.content)) return
+    // Never keep the raw content: it can include large tool results (base64 images).
+    const content = reasoningParts(data.content)
+    const existing = state.messageIndex.get(messageID)
+    if (existing) {
+      if (content.length && !sameReasoning(existing.content, content)) {
+        existing.content = content
+        state.revision++
+        state.segmentsCache = null
         requestRedraw()
-        return
       }
+      return
     }
-    scheduleRefresh(sessionId, 200)
+    if (!content.length) return
+    const message = {
+      id: messageID,
+      type: "assistant",
+      content,
+      time: { created: typeof event.created === "number" ? event.created : Date.now() },
+    }
+    state.messages.push(message)
+    state.messageIndex.set(messageID, message)
+    state.revision++
+    state.segmentsCache = null
+    requestRedraw()
   })
 
   Server.OnEvent("session.revert").Connect((event) => {
@@ -710,7 +949,7 @@ module.exports = plugin.defineWindow((ctx) => {
     } else if (event.type === "session.revert.committed") {
       state.revertMessageID = undefined
       changed.Fire()
-      scheduleRefresh(sessionId, 100)
+      scheduleRefresh(sessionId, 100, true)
     }
   })
 
@@ -727,6 +966,7 @@ module.exports = plugin.defineWindow((ctx) => {
     cancelHandle(state.scroll.targetTimer)
     state.scroll.targetTimer = null
     states.delete(sessionId)
+    invalidateSessionMessages(sessionId)
     changed.Fire()
   })
 
@@ -737,7 +977,15 @@ module.exports = plugin.defineWindow((ctx) => {
     if (session.messagesVersion !== undefined && session.messagesVersion !== state.lastMessagesVersion) {
       state.lastMessagesVersion = session.messagesVersion
       // While a turn streams, reasoning events keep blocks current; refresh once it settles.
-      if (!session.busy) scheduleRefresh(session.id, 350)
+      if (session.busy) {
+        state.refreshWhenIdle = true
+      } else {
+        state.refreshWhenIdle = false
+        scheduleRefresh(session.id, 350)
+      }
+    } else if (!session.busy && state.refreshWhenIdle) {
+      state.refreshWhenIdle = false
+      scheduleRefresh(session.id, 350)
     }
   })
 
@@ -760,13 +1008,18 @@ module.exports = plugin.defineWindow((ctx) => {
     const prefs = getPrefs()
     const target = prefs.target
     const state = getState(sessionId)
+    pumpLoad(sessionId)
     const sc = state.scroll
     const contentVersion = changed.Version()
-    let segments = state.segmentsCache
-    if (!segments || state.segmentsVersion !== contentVersion) {
-      segments = buildSegments(sessionId)
-      state.segmentsCache = segments
-      state.segmentsVersion = contentVersion
+    let segments = []
+    if (state.loaded) {
+      segments = state.segmentsCache
+      if (!segments || state.segmentsVersion !== contentVersion || state.segmentsRevision !== state.revision) {
+        segments = buildSegments(sessionId)
+        state.segmentsCache = segments
+        state.segmentsVersion = contentVersion
+        state.segmentsRevision = state.revision
+      }
     }
     sc.count = segments.length
 
@@ -777,7 +1030,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     // Update what each segment currently wants, and schedule auto translations.
-    const autoVersion = `${contentVersion}|${prefsStore.Version()}|${visible ? 1 : 0}|${localeId}`
+    const autoVersion = `${contentVersion}|${state.revision}|${state.loaded ? 1 : 0}|${prefsStore.Version()}|${visible ? 1 : 0}|${localeId}`
     if (state.autoVersion !== autoVersion) {
       state.autoVersion = autoVersion
       autoKeys.clear()
@@ -796,6 +1049,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     const panelVersion = [
       contentVersion,
+      state.revision,
       scrollCommand.Version(),
       prefsStore.Version(),
       localeId,
@@ -804,12 +1058,14 @@ module.exports = plugin.defineWindow((ctx) => {
       panelState,
       state.loaded ? 1 : 0,
       state.loading ? 1 : 0,
+      state.error || "",
     ].join("|")
 
     const scrollVersion = [
       scrolled.Version(),
       scrollCommand.Version(),
       contentVersion,
+      state.revision,
       prefsStore.Version(),
       localeId,
       sessionId,
@@ -868,7 +1124,9 @@ module.exports = plugin.defineWindow((ctx) => {
             variant: "outline",
             size: "small",
             onPress: view.Handler(() => {
-              task.spawn(() => loadSession(sessionId))
+              task.spawn(() => {
+                loadSession(sessionId)
+              })
             }),
           }),
         ])
@@ -883,7 +1141,7 @@ module.exports = plugin.defineWindow((ctx) => {
           scrollY: false,
           count: currentSegments.length,
           estimatedRowHeight: ROW_ESTIMATE,
-          version: `${localeId}|${currentTarget}|${changed.Version()}`,
+          version: `${localeId}|${currentTarget}|${changed.Version()}|${state.revision}`,
           gap: ROW_GAP,
           rowKey: (index) => currentSegments[index].id,
           onVisibleRows: view.Handler((event) => {

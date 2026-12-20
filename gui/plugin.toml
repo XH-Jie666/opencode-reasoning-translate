@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "reasoning-translate"
 name = "Reasoning translation"
-version = "0.1.0"
+version = "0.1.1"
 contract = "1.22"
 entry = "init.js"
 description = "Translate each reasoning (thinking) block of an OpenCode session in a Desktop side panel."
