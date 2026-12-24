@@ -9,6 +9,9 @@ const CACHE_MAX_CHARS = 2000000
 // and the GUI plugin runs in a VM with a fixed 64 MiB heap.
 const PAGE_LIMIT = 5
 const MAX_PAGES = 2000
+// Each session state keeps its compact reasoning messages; keep only a few
+// recent sessions in the 64 MiB GUI heap and reload old ones from the server.
+const MAX_STATES = 6
 
 const HEADER_HEIGHT = 40
 const LIST_TOP = HEADER_HEIGHT + 1
@@ -61,12 +64,19 @@ function reasoningParts(content) {
   return parts
 }
 
+/**
+ * Keep only compact assistant messages that actually carry reasoning text.
+ * Assistant messages with just tool calls or text would otherwise stay in the
+ * 64 MiB GUI heap for nothing.
+ */
 function compactMessage(raw) {
   if (!raw || typeof raw !== "object" || raw.type !== "assistant" || typeof raw.id !== "string") return null
+  const content = reasoningParts(raw.content)
+  if (!content.length) return null
   const message = {
     id: raw.id,
     type: "assistant",
-    content: reasoningParts(raw.content),
+    content,
   }
   if (raw.time && typeof raw.time.created === "number") message.time = { created: raw.time.created }
   return message
@@ -121,6 +131,16 @@ module.exports = plugin.defineWindow((ctx) => {
   const Sessions = ctx.GetService("Sessions")
   const Store = ctx.GetService("Store")
   const I18n = ctx.GetService("I18n")
+  /** Format a timestamp the way the app writes times (local time zone and locale). */
+  function formatTime(created) {
+    if (!created || typeof created !== "number" || !isFinite(created)) return ""
+    if (typeof I18n.Date === "function") {
+      try {
+        return I18n.Date(created, "time")
+      } catch {}
+    }
+    return clock(created)
+  }
   const changed = ctx.CreateSignal()
   const scrolled = ctx.CreateSignal()
   const scrollCommand = ctx.CreateSignal()
@@ -146,16 +166,17 @@ module.exports = plugin.defineWindow((ctx) => {
 
   function getPrefs() {
     const raw = prefsStore.Get()
+    const storedTarget = raw && typeof raw.target === "string" ? raw.target.trim() : ""
     return {
-      target: raw && typeof raw.target === "string" && raw.target ? raw.target : defaultPrefs.target,
+      target: storedTarget || defaultPrefs.target,
       auto: raw && typeof raw.auto === "boolean" ? raw.auto : defaultPrefs.auto,
       limit: raw && typeof raw.limit === "number" && isFinite(raw.limit) ? Math.max(0, Math.floor(raw.limit)) : defaultPrefs.limit,
     }
   }
 
   function updatePrefs(patch) {
+    // prefsStore.Changed fires `changed` once; firing here too would redraw twice.
     prefsStore.Set(Object.assign({}, getPrefs(), patch))
-    changed.Fire()
   }
 
   prefsStore.Changed.Connect(() => changed.Fire())
@@ -166,7 +187,34 @@ module.exports = plugin.defineWindow((ctx) => {
   const queue = []
   const queuedKeys = new Set()
   const runningKeys = new Set()
+  // Keys evicted from the translation cache; automatic translation must not
+  // immediately re-request them and spin the cache forever. Keep this bounded
+  // by both count and characters so it cannot defeat the cache's memory cap.
+  const evictedKeys = new Map()
+  const EVICTED_MAX = 2000
+  const EVICTED_MAX_CHARS = 500000
+  let evictedChars = 0
   let running = 0
+
+  function evictKey(key) {
+    if (evictedKeys.has(key)) return
+    evictedKeys.set(key, key.length)
+    evictedChars += key.length
+    while (evictedKeys.size > EVICTED_MAX || evictedChars > EVICTED_MAX_CHARS) {
+      const oldest = evictedKeys.keys().next().value
+      if (oldest === undefined) break
+      evictedKeys.delete(oldest)
+      evictedChars -= oldest.length
+    }
+    if (evictedChars < 0) evictedChars = 0
+  }
+
+  function forgetEvicted(key) {
+    const cost = evictedKeys.get(key)
+    if (cost === undefined) return
+    evictedKeys.delete(key)
+    evictedChars -= cost
+  }
 
   function cacheCost(key, entry) {
     let cost = key.length
@@ -189,12 +237,22 @@ module.exports = plugin.defineWindow((ctx) => {
   /** Per-segment debounce timers and the auto-translate keys for the visible panel. */
   const timers = new Map()
   const autoKeys = new Map()
+  // The panel that currently owns autoKeys (and its local debounce timers).
+  // Two sessions can have identical autoVersion strings, so comparing
+  // state.autoVersion alone misses a switch back to an earlier session.
+  let autoOwner = ""
 
   /** Message state per session. Only compact assistant reasoning is kept. */
   const states = new Map()
 
   /** Blocks the user folded, kept for the lifetime of the window. */
   const collapsed = new Set()
+  let collapsedVersion = 0
+  let useTick = 0
+
+  function touchState(state) {
+    state.used = ++useTick
+  }
 
   function getState(sessionId) {
     let state = states.get(sessionId)
@@ -209,6 +267,7 @@ module.exports = plugin.defineWindow((ctx) => {
         nextCursor: null,
         revertMessageID: undefined,
         live: new Map(),
+        liveRevision: 0,
         attempt: 0,
         pendingPath: null,
         pagesLoaded: 0,
@@ -221,15 +280,15 @@ module.exports = plugin.defineWindow((ctx) => {
         lastMessagesVersion: undefined,
         revision: 0,
         segmentsCache: null,
-        segmentsVersion: -1,
         segmentsRevision: -1,
+        segmentsLive: -1,
         autoVersion: "",
+        used: 0,
         visibleRows: { first: 0, last: 0, known: false },
         scroll: {
           y: 0,
           maxY: 0,
           count: 0,
-          layoutKey: "",
           known: false,
           detached: false,
           dragging: false,
@@ -241,7 +300,43 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       states.set(sessionId, state)
     }
+    touchState(state)
     return state
+  }
+
+  function dropState(sessionId) {
+    const state = states.get(sessionId)
+    if (!state) return
+    cancelSessionTimers(sessionId)
+    if (autoOwner === sessionId) {
+      autoOwner = ""
+      autoKeys.clear()
+    }
+    cancelHandle(state.refreshTimer)
+    state.refreshTimer = null
+    cancelHandle(state.scroll.targetTimer)
+    state.scroll.targetTimer = null
+    if (Array.isArray(state.segmentsCache)) {
+      const target = getPrefs().target
+      for (const segment of state.segmentsCache) {
+        if (segment && segment.trimmed) forgetEvicted(segmentKey(segment, target))
+      }
+    }
+    states.delete(sessionId)
+    invalidateSessionMessages(sessionId)
+  }
+
+  function pruneStates(activeSessionId) {
+    if (states.size <= MAX_STATES) return
+    const candidates = []
+    for (const [sessionId, state] of states) {
+      if (sessionId !== activeSessionId) candidates.push([sessionId, state])
+    }
+    candidates.sort((left, right) => left[1].used - right[1].used)
+    for (const [sessionId] of candidates) {
+      if (states.size <= MAX_STATES) break
+      dropState(sessionId)
+    }
   }
 
   function pruneTranslations() {
@@ -250,6 +345,7 @@ module.exports = plugin.defineWindow((ctx) => {
       if (translations.size <= CACHE_MAX && cacheChars <= CACHE_MAX_CHARS) break
       if (entry.status === "translating" || runningKeys.has(key) || queuedKeys.has(key)) continue
       translations.delete(key)
+      evictKey(key)
       cacheChars -= cacheCost(key, entry)
     }
     if (cacheChars < 0) cacheChars = 0
@@ -377,6 +473,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function dropSettledLive(state) {
+    let dropped = false
     for (const [key, live] of state.live) {
       if (!live.ended) continue
       const message = state.messageIndex.get(live.messageID)
@@ -387,8 +484,12 @@ module.exports = plugin.defineWindow((ctx) => {
         const text = part.text.trim()
         return text === liveText || text.startsWith(liveText)
       })
-      if (found) state.live.delete(key)
+      if (found) {
+        state.live.delete(key)
+        dropped = true
+      }
     }
+    if (dropped) state.liveRevision++
   }
 
   function beginLoad(sessionId, full) {
@@ -442,12 +543,17 @@ module.exports = plugin.defineWindow((ctx) => {
       const res = Server.Resource(path, state.attempt, true)
       if (!res || res.status === "loading") return
       if (res.status === "error") {
+        const retryFull = state.reloadFullQueued
+        const retry = state.reloadQueued
         state.pendingPath = null
         state.loading = false
         state.load = null
+        state.reloadQueued = false
+        state.reloadFullQueued = false
         if (!state.loaded) state.error = res.error || "Request failed"
         else state.nextCursor = null
         releasePage(path)
+        if (retry) scheduleRefresh(sessionId, 500, retryFull)
         return
       }
 
@@ -482,7 +588,8 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function scheduleRefresh(sessionId, delayMs, full) {
-    const state = getState(sessionId)
+    const state = states.get(sessionId)
+    if (!state) return
     if (full) state.refreshFull = true
     if (state.refreshTimer) return
     state.refreshTimer = task.delay(Math.max(0.01, delayMs / 1000), () => {
@@ -595,13 +702,6 @@ module.exports = plugin.defineWindow((ctx) => {
     return segments
   }
 
-  function cancelTimer(segmentId) {
-    const timer = timers.get(segmentId)
-    if (!timer) return
-    cancelHandle(timer.handle)
-    timers.delete(segmentId)
-  }
-
   function cancelSessionTimers(sessionId) {
     for (const [segmentId, timer] of timers) {
       if (timer.sessionId !== sessionId) continue
@@ -611,7 +711,9 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function scheduleScrollTargetClear(sessionId, delayMs) {
-    const sc = getState(sessionId).scroll
+    const state = states.get(sessionId)
+    if (!state) return
+    const sc = state.scroll
     cancelHandle(sc.targetTimer)
     sc.targetTimer = null
     sc.targetTimer = task.delay(Math.max(0.01, delayMs / 1000), () => {
@@ -625,9 +727,10 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function setScrollTarget(sessionId, index) {
-    const state = getState(sessionId)
+    const state = states.get(sessionId)
+    if (!state) return
     const sc = state.scroll
-    const count = state.scroll.count || 0
+    const count = sc.count || 0
     if (count <= 0) return
     const next = clamp(Math.round(index), 0, count - 1)
     if (sc.targetIndex === next) {
@@ -662,7 +765,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const viewportH = Math.max(40, panelHeight - LIST_TOP)
     const trackH = Math.max(SCROLLBAR_MIN_THUMB, viewportH - 16)
     let maxY = sc.known ? sc.maxY : 0
-    if (!sc.known || maxY <= 0) {
+    if (!sc.known) {
       const estimated = estimateContentHeight(segments, target)
       maxY = Math.max(0, estimated - viewportH)
     }
@@ -676,15 +779,15 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function applyScrollDrag(sessionId, frac, direction, target) {
-    const state = getState(sessionId)
+    const state = states.get(sessionId)
+    if (!state) return
     const sc = state.scroll
-    const count = state.scroll.count || 0
+    const count = sc.count || 0
     if (count <= 0) return
     const visibleCount = Math.max(1, state.visibleRows.known ? state.visibleRows.last - state.visibleRows.first + 1 : 6)
     const topIndex = clamp(Math.round(frac * (count - 1)), 0, count - 1)
-    let targetIndex = topIndex
-    if (direction > 0) targetIndex = Math.min(count - 1, topIndex + visibleCount - 1)
-    else if (direction === 0) targetIndex = sc.targetIndex === null ? topIndex : sc.targetIndex
+    const targetIndex =
+      direction > 0 ? Math.min(count - 1, topIndex + visibleCount - 1) : topIndex
     setScrollTarget(sessionId, targetIndex)
   }
 
@@ -719,6 +822,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const existing = translations.get(job.key)
     if (existing && (existing.status === "done" || existing.status === "translating")) return
     if (queuedKeys.has(job.key) || runningKeys.has(job.key)) return
+    forgetEvicted(job.key)
     queue.push(job)
     queuedKeys.add(job.key)
     pump()
@@ -728,6 +832,8 @@ module.exports = plugin.defineWindow((ctx) => {
     const json = res && res.json
     if (json && typeof json === "object") {
       if (typeof json.message === "string" && json.message) return json.message
+      if (json.error && typeof json.error === "object" && typeof json.error.message === "string" && json.error.message) return json.error.message
+      if (typeof json.error === "string" && json.error) return json.error
       if (json.data && typeof json.data.message === "string" && json.data.message) return json.data.message
     }
     if (res && typeof res.error === "string" && res.error) return res.error
@@ -770,6 +876,7 @@ module.exports = plugin.defineWindow((ctx) => {
     if (existing && (existing.status === "done" || existing.status === "translating")) return
     if (existing && existing.status === "error" && !force) return
     if (queuedKeys.has(key) || runningKeys.has(key)) return
+    if (!immediate && !force && evictedKeys.has(key)) return
 
     const current = timers.get(segmentId)
     if (current) {
@@ -797,11 +904,13 @@ module.exports = plugin.defineWindow((ctx) => {
   function toggleCollapsed(segmentId) {
     if (collapsed.has(segmentId)) collapsed.delete(segmentId)
     else collapsed.add(segmentId)
+    collapsedVersion++
     changed.Fire()
   }
 
   function toggleCollapseAll(sessionId) {
-    const state = getState(sessionId)
+    const state = states.get(sessionId)
+    if (!state) return
     const segments = state.segmentsCache || buildSegments(sessionId)
     if (!segments.length) return
     const allCollapsed = segments.every((segment) => collapsed.has(segment.id))
@@ -810,6 +919,7 @@ module.exports = plugin.defineWindow((ctx) => {
     } else {
       for (const segment of segments) collapsed.add(segment.id)
     }
+    collapsedVersion++
     changed.Fire()
   }
 
@@ -872,6 +982,7 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       if (typeof data.delta === "string" && data.delta) {
         live.text += data.delta
+        state.liveRevision++
         requestRedraw()
       }
       return
@@ -888,7 +999,10 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         state.live.set(key, live)
       }
-      if (typeof data.text === "string") live.text = data.text
+      if (typeof data.text === "string" && live.text !== data.text) {
+        live.text = data.text
+        state.liveRevision++
+      }
       live.ended = true
       requestRedraw()
       const session = Sessions.Get(sessionId)
@@ -919,11 +1033,18 @@ module.exports = plugin.defineWindow((ctx) => {
       return
     }
     if (!content.length) return
+    const partTime = content.find((part) => part.time && typeof part.time.created === "number")
+    const created =
+      partTime && partTime.time && typeof partTime.time.created === "number"
+        ? partTime.time.created
+        : typeof event.created === "number"
+          ? event.created
+          : Date.now()
     const message = {
       id: messageID,
       type: "assistant",
       content,
-      time: { created: typeof event.created === "number" ? event.created : Date.now() },
+      time: { created },
     }
     state.messages.push(message)
     state.messageIndex.set(messageID, message)
@@ -941,14 +1062,27 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!state) return
     if (event.type === "session.revert.staged") {
       const revert = data.revert
-      state.revertMessageID = revert && typeof revert.messageID === "string" ? revert.messageID : undefined
-      changed.Fire()
+      const next = revert && typeof revert.messageID === "string" ? revert.messageID : undefined
+      if (next !== state.revertMessageID) {
+        state.revertMessageID = next
+        state.revision++
+        state.segmentsCache = null
+        changed.Fire()
+      }
     } else if (event.type === "session.revert.cleared") {
-      state.revertMessageID = undefined
-      changed.Fire()
+      if (state.revertMessageID !== undefined) {
+        state.revertMessageID = undefined
+        state.revision++
+        state.segmentsCache = null
+        changed.Fire()
+      }
     } else if (event.type === "session.revert.committed") {
-      state.revertMessageID = undefined
-      changed.Fire()
+      if (state.revertMessageID !== undefined) {
+        state.revertMessageID = undefined
+        state.revision++
+        state.segmentsCache = null
+        changed.Fire()
+      }
       scheduleRefresh(sessionId, 100, true)
     }
   })
@@ -958,15 +1092,8 @@ module.exports = plugin.defineWindow((ctx) => {
     const data = event.data
     const sessionId = data.sessionID || data.id
     if (typeof sessionId !== "string") return
-    const state = states.get(sessionId)
-    if (!state) return
-    cancelSessionTimers(sessionId)
-    cancelHandle(state.refreshTimer)
-    state.refreshTimer = null
-    cancelHandle(state.scroll.targetTimer)
-    state.scroll.targetTimer = null
-    states.delete(sessionId)
-    invalidateSessionMessages(sessionId)
+    if (!states.has(sessionId)) return
+    dropState(sessionId)
     changed.Fire()
   })
 
@@ -1008,48 +1135,63 @@ module.exports = plugin.defineWindow((ctx) => {
     const prefs = getPrefs()
     const target = prefs.target
     const state = getState(sessionId)
+    pruneStates(sessionId)
     pumpLoad(sessionId)
     const sc = state.scroll
     const contentVersion = changed.Version()
     let segments = []
     if (state.loaded) {
-      segments = state.segmentsCache
-      if (!segments || state.segmentsVersion !== contentVersion || state.segmentsRevision !== state.revision) {
+      if (!state.segmentsCache || state.segmentsRevision !== state.revision || state.segmentsLive !== state.liveRevision) {
         segments = buildSegments(sessionId)
         state.segmentsCache = segments
-        state.segmentsVersion = contentVersion
         state.segmentsRevision = state.revision
+        state.segmentsLive = state.liveRevision
+      } else {
+        segments = state.segmentsCache
       }
     }
     sc.count = segments.length
 
-    const layoutKey = `${segments.length}:${collapsed.size}:${target}:${localeId}`
-    if (layoutKey !== sc.layoutKey) {
-      sc.layoutKey = layoutKey
-      sc.known = false
-    }
+    // Keep the last measured scroll metrics across layout changes. The host reports
+    // fresh maxY/y on scroll (including stickBottom changes) via onScroll; falling
+    // back to the rough height estimate here makes the thumb jump while a row is
+    // toggled or a translation is still settling.
 
     // Update what each segment currently wants, and schedule auto translations.
-    const autoVersion = `${contentVersion}|${state.revision}|${state.loaded ? 1 : 0}|${prefsStore.Version()}|${visible ? 1 : 0}|${localeId}`
-    if (state.autoVersion !== autoVersion) {
-      state.autoVersion = autoVersion
-      autoKeys.clear()
-      const limit = Math.max(0, Math.floor(prefs.limit))
-      const start = limit === 0 ? 0 : Math.max(0, segments.length - limit)
-      for (let index = 0; index < segments.length; index++) {
-        const segment = segments[index]
-        if (!segment.trimmed) continue
-        const key = segment.key || segmentKey(segment, target)
-        segment.key = key
-        if (!prefs.auto || !visible || index < start) continue
-        autoKeys.set(segment.id, key)
-        scheduleTranslation(segment.id, sessionId, key, segment.trimmed, target, false, false)
+    // Translation status updates redraw the panel but must not rebuild this list,
+    // otherwise completions would re-queue entries the cache just evicted.
+    // autoKeys/timers belong to the one visible panel; taking ownership (or
+    // changing anything this pass depends on) rebuilds them, so switching back to
+    // an earlier session never keeps the other session's keys.
+    const autoVersion = `${state.revision}|${state.liveRevision}|${state.loaded ? 1 : 0}|${prefsStore.Version()}|${localeId}`
+    if (visible) {
+      if (autoOwner !== sessionId || state.autoVersion !== autoVersion) {
+        autoOwner = sessionId
+        state.autoVersion = autoVersion
+        autoKeys.clear()
+        if (prefs.auto) {
+          const limit = Math.max(0, Math.floor(prefs.limit))
+          const start = limit === 0 ? 0 : Math.max(0, segments.length - limit)
+          for (let index = start; index < segments.length; index++) {
+            const segment = segments[index]
+            if (!segment || !segment.trimmed) continue
+            const key = segmentKey(segment, target)
+            autoKeys.set(segment.id, key)
+            scheduleTranslation(segment.id, sessionId, key, segment.trimmed, target, false, false)
+          }
+        }
       }
+    } else if (autoOwner === sessionId) {
+      autoOwner = ""
+      autoKeys.clear()
+      state.autoVersion = ""
     }
 
     const panelVersion = [
       contentVersion,
       state.revision,
+      state.liveRevision,
+      collapsedVersion,
       scrollCommand.Version(),
       prefsStore.Version(),
       localeId,
@@ -1066,6 +1208,8 @@ module.exports = plugin.defineWindow((ctx) => {
       scrollCommand.Version(),
       contentVersion,
       state.revision,
+      state.liveRevision,
+      collapsedVersion,
       prefsStore.Version(),
       localeId,
       sessionId,
@@ -1081,7 +1225,7 @@ module.exports = plugin.defineWindow((ctx) => {
       let done = 0
       for (const segment of currentSegments) {
         if (!segment.trimmed) continue
-        const entry = translations.get(segment.key || segmentKey(segment, currentTarget))
+        const entry = translations.get(segmentKey(segment, currentTarget))
         if (entry && entry.status === "done") done++
       }
 
@@ -1141,7 +1285,7 @@ module.exports = plugin.defineWindow((ctx) => {
           scrollY: false,
           count: currentSegments.length,
           estimatedRowHeight: ROW_ESTIMATE,
-          version: `${localeId}|${currentTarget}|${changed.Version()}|${state.revision}`,
+          version: `${localeId}|${currentTarget}|${changed.Version()}|${state.revision}|${state.liveRevision}`,
           gap: ROW_GAP,
           rowKey: (index) => currentSegments[index].id,
           onVisibleRows: view.Handler((event) => {
@@ -1154,7 +1298,7 @@ module.exports = plugin.defineWindow((ctx) => {
           renderRow: (index) => {
             const segment = currentSegments[index]
             if (!segment) return ui.box({})
-            const key = segment.key || (segment.trimmed ? segmentKey(segment, currentTarget) : "")
+            const key = segment.trimmed ? segmentKey(segment, currentTarget) : ""
             const entry = key ? translations.get(key) : undefined
             return renderBlock(view, {
               segment,
@@ -1166,7 +1310,9 @@ module.exports = plugin.defineWindow((ctx) => {
             })
           },
         }
-        if (sc.targetIndex !== null) listProps.scrollToIndex = sc.targetIndex
+        if (sc.targetIndex !== null && currentSegments.length > 0) {
+          listProps.scrollToIndex = clamp(sc.targetIndex, 0, currentSegments.length - 1)
+        }
         body = ui.virtualList(listProps)
       }
 
@@ -1181,7 +1327,9 @@ module.exports = plugin.defineWindow((ctx) => {
           px: 12,
           py: 10,
           onScroll: view.Handler((event) => {
-            const current = getState(sessionId).scroll
+            const currentState = states.get(sessionId)
+            if (!currentState) return
+            const current = currentState.scroll
             if (typeof event.maxY === "number" && isFinite(event.maxY)) {
               current.maxY = Math.max(0, event.maxY)
               current.known = true
@@ -1222,14 +1370,16 @@ module.exports = plugin.defineWindow((ctx) => {
 
   function renderScrollbar(view, sessionId, panelHeight, segments, target) {
     if (segments.length === 0) return null
-    const state = getState(sessionId)
+    const state = states.get(sessionId)
+    if (!state) return null
     const sc = state.scroll
     const metrics = scrollMetrics(state, panelHeight, segments, target)
     if (metrics.maxY < 1) return null
 
     const onDrag = view.Handler((event) => {
       if (!event || typeof event.phase !== "string") return
-      const currentState = getState(sessionId)
+      const currentState = states.get(sessionId)
+      if (!currentState) return
       const current = currentState.scroll
       const cur = scrollMetrics(currentState, panelHeight, segments, target)
       const rawY = typeof event.y === "number" && isFinite(event.y) ? event.y : undefined
@@ -1256,7 +1406,10 @@ module.exports = plugin.defineWindow((ctx) => {
         const frac = current.dragFrac
         const direction = frac > cur.frac ? 1 : frac < cur.frac ? -1 : 0
         scrollCommand.Fire()
-        if (direction !== 0 || current.targetIndex === null) applyScrollDrag(sessionId, frac, direction, target)
+        // Pressing the thumb itself (direction 0) must not jump the list: the
+        // linear thumb-to-row estimate is only applied once the pointer moves
+        // or the track is clicked.
+        if (direction !== 0) applyScrollDrag(sessionId, frac, direction, target)
         return
       }
 
@@ -1331,7 +1484,7 @@ module.exports = plugin.defineWindow((ctx) => {
         onPress: view.Handler(onToggle),
       }),
       ui.text(index + 1, { size: 11, color: "text-weak", weight: "semibold" }),
-      ui.text(clock(segment.created), { size: 11, color: "text-weak" }),
+      ui.text(formatTime(segment.created), { size: 11, color: "text-weak" }),
       ui.spacer({}),
     ]
 
@@ -1390,6 +1543,9 @@ module.exports = plugin.defineWindow((ctx) => {
     const version = `${changed.Version()}|${prefsStore.Version()}|${I18n.Locale().id}`
     return view.Memo("settings", version, () => {
       const prefs = getPrefs()
+      const targetOptions = TARGETS.some((item) => item.value === prefs.target)
+        ? TARGETS
+        : [{ value: prefs.target, label: prefs.target }, ...TARGETS]
       return ui.col({ w: "full", gap: 16, pb: 24 }, [
         ui.settingsList({ title: I18n.T("settings.section") }, [
           ui.settingsRow(
@@ -1400,7 +1556,7 @@ module.exports = plugin.defineWindow((ctx) => {
             },
             ui.select({
               value: prefs.target,
-              options: TARGETS,
+              options: targetOptions,
               onChange: view.Handler((event) => {
                 if (typeof event.value === "string" && event.value) updatePrefs({ target: event.value })
               }),
@@ -1456,14 +1612,27 @@ module.exports = plugin.defineWindow((ctx) => {
       kind: "menu",
     },
     onClose: (props) => {
-      const state = props && props.sessionId ? states.get(props.sessionId) : undefined
+      const closedId = props && props.sessionId ? props.sessionId : ""
+      const state = closedId ? states.get(closedId) : undefined
       if (state) {
-        cancelSessionTimers(props.sessionId)
+        cancelSessionTimers(closedId)
         cancelHandle(state.scroll.targetTimer)
         state.scroll.targetTimer = null
         state.scroll.dragging = false
+        if (state.scroll.targetIndex !== null) {
+          state.scroll.targetIndex = null
+          scrollCommand.Fire()
+        }
+        // Force the auto-translate pass to run again when the panel reopens.
+        state.autoVersion = ""
+        touchState(state)
       }
-      autoKeys.clear()
+      // Only drop the shared auto keys when this panel actually owned them;
+      // another open panel may own them (e.g. split view switching sessions).
+      if (!closedId || autoOwner === closedId) {
+        autoOwner = ""
+        autoKeys.clear()
+      }
       changed.Fire()
     },
     render: renderPanel,
@@ -1472,7 +1641,7 @@ module.exports = plugin.defineWindow((ctx) => {
   ctx.AddCommand({
     id: "toggle",
     title: I18n.T("command.toggle"),
-    bind: "mod+alt+t",
+    bind: "mod+alt+shift+t",
     requiresSession: true,
     enabled: () => !!Sessions.Routed(),
     run: () => {

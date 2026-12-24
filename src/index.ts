@@ -11,13 +11,15 @@ export default Plugin.define({
   id: "reasoning-translate",
   async setup(ctx) {
     const options = (ctx.options ?? {}) as Record<string, unknown>
-    const provider = options.provider === "azure" ? "azure" : "bing"
+    const requested = typeof options.provider === "string" ? options.provider.trim().toLowerCase() : ""
+    const provider = requested === "azure" || requested === "bing" ? requested : undefined
     const hosts = Array.isArray(options.hosts) ? options.hosts.filter((host): host is string => typeof host === "string") : undefined
+    const azureKey = text(options.azureKey)
 
     const translator = createTranslator({
       provider,
       hosts,
-      azureKey: text(options.azureKey),
+      azureKey,
       azureRegion: text(options.azureRegion),
     })
     const fallbackTarget = text(options.target) ?? "zh-Hans"
@@ -25,7 +27,7 @@ export default Plugin.define({
     await ctx.rpc.register(ThinkingTranslate, {
       async translate(value, context) {
         const input = value as TranslateInput
-        const source = (input.text ?? "").trim()
+        const source = typeof input.text === "string" ? input.text.trim() : ""
         if (!source) return { text: "" }
 
         try {

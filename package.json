@@ -1,6 +1,6 @@
 {
   "name": "opencode-reasoning-translate",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
   "description": "OpenCode V2 Desktop side panel that translates every reasoning (thinking) block with Bing Translator or Azure AI Translator",
   "license": "MIT",
@@ -43,7 +43,7 @@
     "test": "node scripts/test-translator.mjs"
   },
   "dependencies": {
-    "@opencode/plugin": "2.6.4"
+    "@opencode/plugin": "2.6.7"
   },
   "devDependencies": {
     "typescript": "^5.9.0"
