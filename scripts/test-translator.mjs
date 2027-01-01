@@ -57,7 +57,10 @@ function mockBing(options = {}) {
 
       // The real Bing web endpoint silently drops literal "+".
       const translated = text.replace(/\+/g, "")
-      return new Response(JSON.stringify([{ translations: [{ text: translated }] }]), {
+      // varyByCall makes every backend response distinguishable, so cache hits
+      // and cache bypassing can be told apart.
+      const output = options.varyByCall ? `${translated}#${state.postCalls}` : translated
+      return new Response(JSON.stringify([{ translations: [{ text: output }] }]), {
         status: 200,
         headers: { "content-type": "application/json" },
       })
@@ -107,6 +110,27 @@ try {
     assert.equal(state.postCalls, 2)
     assert.equal(state.received[0].text, "x".repeat(500))
     assert.equal(state.received[1].text, "y".repeat(500) + "\n1⟦P⟧1")
+  })
+
+  await test("fresh bypasses the translator cache and replaces the cached result", async () => {
+    const state = mockBing({ varyByCall: true })
+    const translator = createTranslator({ provider: "bing", hosts: ["mock.test"] })
+
+    const first = await translator.translate("hello", "zh-Hans")
+    assert.equal(first, "hello#1")
+    assert.equal(state.postCalls, 1)
+
+    const cached = await translator.translate("hello", "zh-Hans")
+    assert.equal(cached, "hello#1")
+    assert.equal(state.postCalls, 1, "repeated translation is served from cache")
+
+    const fresh = await translator.translate("hello", "zh-Hans", undefined, true)
+    assert.equal(fresh, "hello#2")
+    assert.equal(state.postCalls, 2, "fresh skips the cached result")
+
+    const after = await translator.translate("hello", "zh-Hans")
+    assert.equal(after, "hello#2", "the fresh result replaces the cached one")
+    assert.equal(state.postCalls, 2, "the replaced result is cached")
   })
 
   await test("failed chunks share a single Bing session refresh", async () => {

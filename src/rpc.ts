@@ -14,6 +14,7 @@ export const ThinkingTranslate = Rpc.define({
         properties: {
           text: { type: "string" },
           target: { type: "string" },
+          fresh: { type: "boolean" },
         },
         required: ["text"],
         additionalProperties: false,
@@ -37,9 +38,30 @@ export const ThinkingTranslate = Rpc.define({
         },
       },
     },
+    configure: {
+      input: {
+        type: "object",
+        properties: {
+          target: { type: "string" },
+          replace: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          target: { type: "string" },
+          replace: { type: "boolean" },
+        },
+        required: ["target", "replace"],
+        additionalProperties: false,
+      },
+    },
   },
   events: {},
 })
 
-export type TranslateInput = { text: string; target?: string }
+export type TranslateInput = { text: string; target?: string; fresh?: boolean }
 export type TranslateOutput = { text: string }
+export type ConfigureInput = { target?: string; replace?: boolean }
+export type ConfigureOutput = { target: string; replace: boolean }

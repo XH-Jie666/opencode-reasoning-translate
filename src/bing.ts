@@ -18,7 +18,8 @@ export type TranslatorOptions = {
 }
 
 export interface Translator {
-  translate(text: string, target: string, signal?: AbortSignal): Promise<string>
+  /** `fresh` bypasses the in-memory cache, so an explicit "translate again" reaches the backend. */
+  translate(text: string, target: string, signal?: AbortSignal, fresh?: boolean): Promise<string>
 }
 
 const UA =
@@ -390,14 +391,16 @@ export function createTranslator(options: TranslatorOptions = {}): Translator {
   }
 
   return {
-    async translate(text, target, signal) {
+    async translate(text, target, signal, fresh = false) {
       const source = text.trim()
       if (!source) return ""
       if (signal?.aborted) throw abortError(signal)
 
       const key = `${VERSION}\u0000${target}\u0000${source}`
-      const cached = getCached(key)
-      if (cached !== undefined) return cached
+      if (!fresh) {
+        const cached = getCached(key)
+        if (cached !== undefined) return cached
+      }
 
       const pieces = chunk(source)
       // Azure keeps "+" intact, so only Bing needs the placeholder.

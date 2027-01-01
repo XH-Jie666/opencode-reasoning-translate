@@ -8,6 +8,8 @@ const CACHE_MAX_CHARS = 2000000
 // Keep each page small: messages can contain large tool results (base64 images),
 // and the GUI plugin runs in a VM with a fixed 64 MiB heap.
 const PAGE_LIMIT = 5
+// User prompts may carry base64 file attachments, so their pages are smaller.
+const USER_PAGE_LIMIT = 3
 const MAX_PAGES = 2000
 // Each session state keeps its compact reasoning messages; keep only a few
 // recent sessions in the 64 MiB GUI heap and reload old ones from the server.
@@ -20,7 +22,15 @@ const SCROLLBAR_THUMB_WIDTH = 6
 const SCROLLBAR_MIN_THUMB = 28
 const ROW_ESTIMATE = 84
 const ROW_GAP = 14
+const GROUP_HEADER_ESTIMATE = 36
 const FOLLOW_SLACK = 28
+// Keep a short single-line preview of each user message so a group header can
+// tell the reader which prompt its reasoning blocks answer.
+const USER_PREVIEW = 80
+// Incremental user-message sync only looks at the newest prompts; small pages
+// keep the request light even when a prompt carries a large attachment body.
+const SYNC_PAGE_LIMIT = 3
+const SYNC_MAX_PAGES = 5
 
 const TARGETS = [
   { value: "zh-Hans", label: "简体中文 (zh-Hans)" },
@@ -80,6 +90,22 @@ function compactMessage(raw) {
   }
   if (raw.time && typeof raw.time.created === "number") message.time = { created: raw.time.created }
   return message
+}
+
+function previewText(text) {
+  if (typeof text !== "string") return ""
+  const limit = USER_PREVIEW * 5
+  const head = text.length > limit ? text.slice(0, limit) : text
+  const flat = head.replace(/\s+/g, " ").trim()
+  if (!flat) return ""
+  if (flat.length > USER_PREVIEW) return `${flat.slice(0, USER_PREVIEW)}…`
+  return text.length > limit ? `${flat}…` : flat
+}
+
+function compareUsers(left, right) {
+  if (left.created !== right.created) return left.created - right.created
+  if (left.id === right.id) return 0
+  return left.id < right.id ? -1 : 1
 }
 
 function sameReasoning(left, right) {
@@ -161,7 +187,8 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   const optionTarget = typeof ctx.options.target === "string" && ctx.options.target.trim() ? ctx.options.target.trim() : "zh-Hans"
-  const defaultPrefs = { target: optionTarget, auto: true, limit: 30 }
+  const optionReplace = typeof ctx.options.replace === "boolean" ? ctx.options.replace : false
+  const defaultPrefs = { target: optionTarget, auto: true, limit: 30, replace: optionReplace }
   const prefsStore = Store.Value("prefs", defaultPrefs)
 
   function getPrefs() {
@@ -171,6 +198,7 @@ module.exports = plugin.defineWindow((ctx) => {
       target: storedTarget || defaultPrefs.target,
       auto: raw && typeof raw.auto === "boolean" ? raw.auto : defaultPrefs.auto,
       limit: raw && typeof raw.limit === "number" && isFinite(raw.limit) ? Math.max(0, Math.floor(raw.limit)) : defaultPrefs.limit,
+      replace: raw && typeof raw.replace === "boolean" ? raw.replace : defaultPrefs.replace,
     }
   }
 
@@ -179,7 +207,44 @@ module.exports = plugin.defineWindow((ctx) => {
     prefsStore.Set(Object.assign({}, getPrefs(), patch))
   }
 
-  prefsStore.Changed.Connect(() => changed.Fire())
+  // Keep the server half's stream replacement setting in sync with the GUI
+  // prefs. The server also persists it, so a server-only reload keeps working.
+  let syncedServerKey = ""
+  let syncingServer = false
+
+  function serverPrefsKey(prefs) {
+    return `${prefs.target}\u0000${prefs.replace ? "1" : "0"}`
+  }
+
+  function syncServerPrefs() {
+    if (syncingServer) return
+    const prefs = getPrefs()
+    const key = serverPrefsKey(prefs)
+    if (key === syncedServerKey) return
+    syncingServer = true
+    task.spawn(async () => {
+      try {
+        const res = await Server.RpcAsync("reasoning-translate", "configure", {
+          target: prefs.target,
+          replace: prefs.replace,
+        })
+        if (res && res.ok) syncedServerKey = key
+      } catch {
+      } finally {
+        syncingServer = false
+      }
+      // If the prefs changed while the request was in flight, send the latest
+      // values now instead of leaving the server on the older ones until the
+      // next UI event.
+      if (serverPrefsKey(getPrefs()) !== key) syncServerPrefs()
+    })
+  }
+
+  prefsStore.Changed.Connect(() => {
+    changed.Fire()
+    syncServerPrefs()
+  })
+  syncServerPrefs()
 
   /** Translation results shared by every panel in this window, keyed by target + source text. */
   const translations = new Map()
@@ -248,6 +313,9 @@ module.exports = plugin.defineWindow((ctx) => {
   /** Blocks the user folded, kept for the lifetime of the window. */
   const collapsed = new Set()
   let collapsedVersion = 0
+  /** Groups (one per user message) the user folded, kept for the lifetime of the window. */
+  const collapsedGroups = new Set()
+  let groupCollapsedVersion = 0
   let useTick = 0
 
   function touchState(state) {
@@ -265,6 +333,15 @@ module.exports = plugin.defineWindow((ctx) => {
         messages: [],
         messageIndex: new Map(),
         nextCursor: null,
+        // User messages anchor the groups. Only their id/time/preview is kept.
+        users: [],
+        userIndex: new Map(),
+        userNextCursor: null,
+        userPendingPath: null,
+        userPagesLoaded: 0,
+        userSyncTimer: null,
+        userSyncRunning: false,
+        userSyncQueued: false,
         revertMessageID: undefined,
         live: new Map(),
         liveRevision: 0,
@@ -282,6 +359,11 @@ module.exports = plugin.defineWindow((ctx) => {
         segmentsCache: null,
         segmentsRevision: -1,
         segmentsLive: -1,
+        groupsCache: null,
+        rowsCache: null,
+        rowsRevision: -1,
+        rowsLive: -1,
+        rowsGroupVersion: -1,
         autoVersion: "",
         used: 0,
         visibleRows: { first: 0, last: 0, known: false },
@@ -314,8 +396,12 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     cancelHandle(state.refreshTimer)
     state.refreshTimer = null
+    cancelHandle(state.userSyncTimer)
+    state.userSyncTimer = null
     cancelHandle(state.scroll.targetTimer)
     state.scroll.targetTimer = null
+    state.groupsCache = null
+    state.rowsCache = null
     if (Array.isArray(state.segmentsCache)) {
       const target = getPrefs().target
       for (const segment of state.segmentsCache) {
@@ -362,6 +448,13 @@ module.exports = plugin.defineWindow((ctx) => {
     return `${base}?type=assistant&order=asc&limit=${PAGE_LIMIT}`
   }
 
+  /** Same pagination as messagePath, for the user messages that delimit the groups. */
+  function userMessagePath(sessionId, cursor) {
+    const base = messageBase(sessionId)
+    if (cursor) return `${base}?type=user&limit=${USER_PAGE_LIMIT}&cursor=${Server.EncodeUri(cursor)}`
+    return `${base}?type=user&order=asc&limit=${USER_PAGE_LIMIT}`
+  }
+
   function invalidateSessionMessages(sessionId) {
     try {
       Server.Invalidate(messageBase(sessionId))
@@ -406,8 +499,39 @@ module.exports = plugin.defineWindow((ctx) => {
     return true
   }
 
-  /** Parse one page of split items, keeping only compact reasoning messages. */
-  function applyPage(state, res) {
+  /** Apply one user message to the session state, keeping only its id, time and a short preview. */
+  function applyUser(state, raw) {
+    if (!raw || typeof raw !== "object" || raw.type !== "user" || typeof raw.id !== "string") return false
+    const load = state.load
+    if (load && load.reset && !load.userSeen.has(raw.id)) {
+      load.userSeen.add(raw.id)
+      load.userOrder.push(raw.id)
+    }
+    const created = raw.time && typeof raw.time.created === "number" ? raw.time.created : 0
+    const preview = previewText(raw.text)
+    const existing = state.userIndex.get(raw.id)
+    if (!existing) {
+      const user = { id: raw.id, created, preview }
+      state.users.push(user)
+      state.userIndex.set(raw.id, user)
+      return true
+    }
+    if (existing.created !== created || existing.preview !== preview) {
+      existing.created = created
+      existing.preview = preview
+      return true
+    }
+    return false
+  }
+
+  function pageCursor(res) {
+    const json = res.json && typeof res.json === "object" ? res.json : null
+    const cursor = json && json.cursor && typeof json.cursor === "object" ? json.cursor : null
+    return cursor && typeof cursor.next === "string" && cursor.next ? cursor.next : null
+  }
+
+  /** Parse one page of split items (or a plain JSON list), calling `apply` for every item. */
+  function applyPaged(res, apply) {
     let count = 0
     let changedAny = false
     if (Array.isArray(res.items)) {
@@ -420,7 +544,7 @@ module.exports = plugin.defineWindow((ctx) => {
         } catch {
           continue
         }
-        if (applyMessage(state, raw)) changedAny = true
+        if (apply(raw)) changedAny = true
         raw = null
       }
     } else {
@@ -429,17 +553,30 @@ module.exports = plugin.defineWindow((ctx) => {
       const data = Array.isArray(json && json.data) ? json.data : Array.isArray(json) ? json : []
       count = data.length
       for (const raw of data) {
-        if (applyMessage(state, raw)) changedAny = true
+        if (apply(raw)) changedAny = true
       }
     }
-    const json = res.json && typeof res.json === "object" ? res.json : null
-    const cursor = json && json.cursor && typeof json.cursor === "object" ? json.cursor : null
-    const next = cursor && typeof cursor.next === "string" && cursor.next ? cursor.next : null
-    if (changedAny) {
+    return { count, changedAny, next: pageCursor(res) }
+  }
+
+  /** Parse one page of split items, keeping only compact reasoning messages. */
+  function applyPage(state, res) {
+    const page = applyPaged(res, (raw) => applyMessage(state, raw))
+    if (page.changedAny) {
       state.revision++
       state.segmentsCache = null
     }
-    return { count, next }
+    return { count: page.count, next: page.next }
+  }
+
+  /** Parse one page of split items, keeping only compact user message anchors. */
+  function applyUserPage(state, res) {
+    const page = applyPaged(res, (raw) => applyUser(state, raw))
+    if (page.changedAny) {
+      state.revision++
+      state.segmentsCache = null
+    }
+    return { count: page.count, next: page.next }
   }
 
   /** Finish a full refresh: drop messages that no longer exist and restore API order. */
@@ -447,6 +584,8 @@ module.exports = plugin.defineWindow((ctx) => {
     const load = state.load
     state.load = null
     if (!load || !load.reset) return
+    let changedAny = false
+
     for (const message of state.messages) {
       if (!load.seen.has(message.id)) state.messageIndex.delete(message.id)
     }
@@ -467,6 +606,35 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     if (orderChanged) {
       state.messages = ordered
+      changedAny = true
+    }
+
+    for (const user of state.users) {
+      if (!load.userSeen.has(user.id)) state.userIndex.delete(user.id)
+    }
+    const orderedUsers = []
+    for (const id of load.userOrder) {
+      const user = state.userIndex.get(id)
+      if (user) orderedUsers.push(user)
+    }
+    // Group ownership is resolved by (created, id), so keep the anchors in that order.
+    orderedUsers.sort(compareUsers)
+    const previousUsers = state.users
+    let usersChanged = orderedUsers.length !== previousUsers.length
+    if (!usersChanged) {
+      for (let index = 0; index < orderedUsers.length; index++) {
+        if (orderedUsers[index] !== previousUsers[index]) {
+          usersChanged = true
+          break
+        }
+      }
+    }
+    if (usersChanged) {
+      state.users = orderedUsers
+      changedAny = true
+    }
+
+    if (changedAny) {
       state.revision++
       state.segmentsCache = null
     }
@@ -494,7 +662,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
   function beginLoad(sessionId, full) {
     const state = getState(sessionId)
-    if (state.loading || state.pendingPath) {
+    if (state.loading || state.pendingPath || state.userPendingPath) {
       state.reloadQueued = true
       if (full) state.reloadFullQueued = true
       requestRedraw()
@@ -502,18 +670,29 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     // Refresh when already loaded; resume an interrupted first load from its cursor.
-    const reset = !!full || state.loaded || state.messages.length === 0
+    const reset = !!full || state.loaded || (state.messages.length === 0 && state.users.length === 0)
     state.attempt++
     const attempt = state.attempt
     state.loading = true
     state.error = ""
     state.pagesLoaded = 0
-    state.load = reset ? { reset: true, seen: new Set(), order: [] } : { reset: false, seen: null, order: null }
+    state.userPagesLoaded = 0
+    state.load = reset
+      ? { reset: true, seen: new Set(), order: [], userSeen: new Set(), userOrder: [] }
+      : { reset: false, seen: null, order: null, userSeen: null, userOrder: null }
     if (reset) {
       state.nextCursor = null
+      state.userNextCursor = null
       invalidateSessionMessages(sessionId)
     }
+    // A user-message sync scheduled while this load runs is replayed once it settles.
+    if (state.userSyncTimer) {
+      cancelHandle(state.userSyncTimer)
+      state.userSyncTimer = null
+      state.userSyncQueued = true
+    }
     state.pendingPath = messagePath(sessionId, reset ? null : state.nextCursor)
+    state.userPendingPath = userMessagePath(sessionId, reset ? null : state.userNextCursor)
 
     task.spawn(async () => {
       try {
@@ -534,38 +713,57 @@ module.exports = plugin.defineWindow((ctx) => {
     requestRedraw()
   }
 
-  /** Drive the paginated Server.Resource reads during render, one small page at a time. */
+  /**
+   * Drive the paginated Server.Resource reads during render, one small page at a
+   * time. Assistant reasoning and user message anchors are paged alternately so
+   * neither list is stuck waiting behind the other.
+   */
   function pumpLoad(sessionId) {
     const state = states.get(sessionId)
-    if (!state || !state.pendingPath) return
-    for (let guard = 0; guard < 8 && state.pendingPath; guard++) {
-      const path = state.pendingPath
+    if (!state || (!state.pendingPath && !state.userPendingPath)) return
+    for (let guard = 0; guard < 12 && (state.pendingPath || state.userPendingPath); guard++) {
+      const takeUser =
+        !!state.userPendingPath && (!state.pendingPath || state.userPagesLoaded <= state.pagesLoaded)
+      const path = takeUser ? state.userPendingPath : state.pendingPath
       const res = Server.Resource(path, state.attempt, true)
       if (!res || res.status === "loading") return
       if (res.status === "error") {
         const retryFull = state.reloadFullQueued
         const retry = state.reloadQueued
         state.pendingPath = null
+        state.userPendingPath = null
         state.loading = false
         state.load = null
         state.reloadQueued = false
         state.reloadFullQueued = false
         if (!state.loaded) state.error = res.error || "Request failed"
-        else state.nextCursor = null
+        else {
+          state.nextCursor = null
+          state.userNextCursor = null
+        }
         releasePage(path)
         if (retry) scheduleRefresh(sessionId, 500, retryFull)
         return
       }
 
-      const page = applyPage(state, res)
-      state.pagesLoaded++
-      state.nextCursor = page.count > 0 ? page.next : null
-      releasePage(path)
+      if (takeUser) {
+        const page = applyUserPage(state, res)
+        state.userPagesLoaded++
+        state.userNextCursor = page.count > 0 ? page.next : null
+        releasePage(path)
+        const done = page.count === 0 || !page.next || state.userPagesLoaded >= MAX_PAGES
+        state.userPendingPath = done ? null : userMessagePath(sessionId, page.next)
+      } else {
+        const page = applyPage(state, res)
+        state.pagesLoaded++
+        state.nextCursor = page.count > 0 ? page.next : null
+        releasePage(path)
+        const done = page.count === 0 || !page.next || state.pagesLoaded >= MAX_PAGES
+        state.pendingPath = done ? null : messagePath(sessionId, page.next)
+      }
 
-      const done = page.count === 0 || !page.next || state.pagesLoaded >= MAX_PAGES
-      if (done) {
+      if (!state.pendingPath && !state.userPendingPath) {
         finalizeLoad(state)
-        state.pendingPath = null
         state.loading = false
         state.loaded = true
         state.error = ""
@@ -576,11 +774,11 @@ module.exports = plugin.defineWindow((ctx) => {
           state.reloadFullQueued = false
           scheduleRefresh(sessionId, 80, nextFull)
         }
+        flushQueuedUserSync(sessionId, state)
         return
       }
-      state.pendingPath = messagePath(sessionId, page.next)
     }
-    if (state.pendingPath) requestRedraw()
+    if (state.pendingPath || state.userPendingPath) requestRedraw()
   }
 
   function loadSession(sessionId, full) {
@@ -652,7 +850,9 @@ module.exports = plugin.defineWindow((ctx) => {
           (part.time && typeof part.time.created === "number" && part.time.created) ||
           (message.time && typeof message.time.created === "number" && message.time.created) ||
           0
-        const segment = { id: segmentId, text, trimmed, created }
+        const messageCreated =
+          (message.time && typeof message.time.created === "number" && message.time.created) || created
+        const segment = { id: segmentId, text, trimmed, created, messageID: message.id, messageCreated }
         segments.push(segment)
         messageSegments.push(segment)
       }
@@ -695,11 +895,114 @@ module.exports = plugin.defineWindow((ctx) => {
         text: liveText,
         trimmed: liveTrim,
         created: live.created,
+        messageID: live.messageID,
+        messageCreated: live.created,
+        live: true,
       })
     }
     extras.sort((left, right) => left.created - right.created)
     for (const extra of extras) segments.push(extra)
     return segments
+  }
+
+  /**
+   * Index of the last user message created before `segment`'s assistant message,
+   * or -1 when the segment predates every loaded user message. Message ids are
+   * time ordered, so they break ties within the same millisecond.
+   */
+  function groupOwnerIndex(users, segment) {
+    const at = segment.messageCreated || segment.created || 0
+    const id = typeof segment.messageID === "string" ? segment.messageID : ""
+    let lo = 0
+    let hi = users.length - 1
+    let found = -1
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1
+      const user = users[mid]
+      const before = user.created < at || (user.created === at && (!id || user.id < id))
+      if (before) {
+        found = mid
+        lo = mid + 1
+      } else {
+        hi = mid - 1
+      }
+    }
+    return found
+  }
+
+  /** Split reasoning segments into one group per user message that has reasoning. */
+  function buildGroups(sessionId, state, segments) {
+    const groups = []
+    if (!segments.length) return groups
+    const users = state.users
+    let current = null
+    let turn = 0
+    for (let index = 0; index < segments.length; index++) {
+      const segment = segments[index]
+      const ownerIndex = users.length ? groupOwnerIndex(users, segment) : -1
+      const owner = ownerIndex >= 0 ? users[ownerIndex] : null
+      const key = owner ? owner.id : `start:${sessionId}`
+      if (!current || current.key !== key) {
+        if (owner) turn++
+        current = {
+          key,
+          turn: owner ? turn : 0,
+          created: owner ? owner.created : 0,
+          preview: owner ? owner.preview : "",
+          segments: [],
+          firstIndex: index,
+        }
+        groups.push(current)
+      }
+      current.segments.push(segment)
+    }
+    return groups
+  }
+
+  /** Flatten groups and their visible segments into virtual list rows. */
+  function buildRows(groups) {
+    const rows = []
+    for (const group of groups) {
+      const folded = collapsedGroups.has(group.key)
+      rows.push({ kind: "group", key: `group:${group.key}`, group })
+      if (folded) continue
+      for (let offset = 0; offset < group.segments.length; offset++) {
+        const segment = group.segments[offset]
+        rows.push({ kind: "segment", key: segment.id, segment, index: group.firstIndex + offset, group })
+      }
+    }
+    return rows
+  }
+
+  /** Rebuild segments and their groups when messages, user anchors or live text changed. */
+  function ensureDerived(state, sessionId) {
+    if (!state.segmentsCache || state.segmentsRevision !== state.revision || state.segmentsLive !== state.liveRevision) {
+      state.segmentsCache = buildSegments(sessionId)
+      state.groupsCache = buildGroups(sessionId, state, state.segmentsCache)
+      state.segmentsRevision = state.revision
+      state.segmentsLive = state.liveRevision
+    }
+    return state.segmentsCache
+  }
+
+  function currentGroups(state, sessionId) {
+    ensureDerived(state, sessionId)
+    return state.groupsCache || []
+  }
+
+  function getRows(state, groups) {
+    if (
+      !state.rowsCache ||
+      state.rowsRevision !== state.revision ||
+      state.rowsLive !== state.liveRevision ||
+      state.rowsGroupVersion !== groupCollapsedVersion
+    ) {
+      state.rowsCache = buildRows(groups)
+      state.rowsRevision = state.revision
+      state.rowsLive = state.liveRevision
+      state.rowsGroupVersion = groupCollapsedVersion
+    }
+    return state.rowsCache
   }
 
   function cancelSessionTimers(sessionId) {
@@ -741,9 +1044,14 @@ module.exports = plugin.defineWindow((ctx) => {
     scrollCommand.Fire()
   }
 
-  function estimateContentHeight(segments, target) {
+  function estimateContentHeight(rows, target) {
     let height = 20
-    for (const segment of segments) {
+    for (const row of rows) {
+      if (row.kind === "group") {
+        height += GROUP_HEADER_ESTIMATE + ROW_GAP
+        continue
+      }
+      const segment = row.segment
       height += 28
       if (!collapsed.has(segment.id)) {
         const entry = translations.get(segment.trimmed ? segmentKey(segment, target) : "")
@@ -760,13 +1068,13 @@ module.exports = plugin.defineWindow((ctx) => {
     return height
   }
 
-  function scrollMetrics(state, panelHeight, segments, target) {
+  function scrollMetrics(state, panelHeight, rows, target) {
     const sc = state.scroll
     const viewportH = Math.max(40, panelHeight - LIST_TOP)
     const trackH = Math.max(SCROLLBAR_MIN_THUMB, viewportH - 16)
     let maxY = sc.known ? sc.maxY : 0
     if (!sc.known) {
-      const estimated = estimateContentHeight(segments, target)
+      const estimated = estimateContentHeight(rows, target)
       maxY = Math.max(0, estimated - viewportH)
     }
     const contentH = viewportH + maxY
@@ -797,7 +1105,8 @@ module.exports = plugin.defineWindow((ctx) => {
       queuedKeys.delete(job.key)
       if (runningKeys.has(job.key)) continue
       const existing = translations.get(job.key)
-      if (existing && (existing.status === "done" || existing.status === "translating")) continue
+      if (existing && existing.status === "translating") continue
+      if (!job.retranslate && existing && existing.status === "done") continue
 
       runningKeys.add(job.key)
       running++
@@ -818,14 +1127,23 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  function enqueue(job) {
+  /**
+   * Queue a translation job. `retranslate` lets an explicit "translate again"
+   * replace an existing translation and asks the server to skip its cache; a
+   * normal job leaves done blocks alone.
+   */
+  function enqueue(job, retranslate) {
     const existing = translations.get(job.key)
-    if (existing && (existing.status === "done" || existing.status === "translating")) return
+    if (existing && existing.status === "translating") return
+    if (!retranslate && existing && existing.status === "done") return
     if (queuedKeys.has(job.key) || runningKeys.has(job.key)) return
     forgetEvicted(job.key)
-    queue.push(job)
+    queue.push(retranslate ? { key: job.key, source: job.source, target: job.target, retranslate: true } : job)
     queuedKeys.add(job.key)
     pump()
+    // A job still waiting for a concurrency slot has no entry yet; redraw so it
+    // shows as translating instead of still offering its Translate button.
+    if (queuedKeys.has(job.key)) changed.Fire()
   }
 
   function responseError(res) {
@@ -846,7 +1164,9 @@ module.exports = plugin.defineWindow((ctx) => {
     changed.Fire()
 
     try {
-      const res = await Server.RpcAsync("reasoning-translate", "translate", { text: job.source, target: job.target })
+      const input = { text: job.source, target: job.target }
+      if (job.retranslate) input.fresh = true
+      const res = await Server.RpcAsync("reasoning-translate", "translate", input)
       const json = res && res.json
       const unwrapped = json && typeof json === "object" && json.output && typeof json.output === "object" ? json.output : json
       if (res && res.ok && unwrapped && typeof unwrapped.text === "string") {
@@ -871,6 +1191,13 @@ module.exports = plugin.defineWindow((ctx) => {
     changed.Fire()
   }
 
+  function cancelSegmentTimer(segmentId) {
+    const current = timers.get(segmentId)
+    if (!current) return
+    cancelHandle(current.handle)
+    timers.delete(segmentId)
+  }
+
   function scheduleTranslation(segmentId, sessionId, key, source, target, immediate, force) {
     const existing = translations.get(key)
     if (existing && (existing.status === "done" || existing.status === "translating")) return
@@ -881,8 +1208,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const current = timers.get(segmentId)
     if (current) {
       if (!immediate && current.key === key) return
-      cancelHandle(current.handle)
-      timers.delete(segmentId)
+      cancelSegmentTimer(segmentId)
     }
 
     if (immediate) {
@@ -908,32 +1234,153 @@ module.exports = plugin.defineWindow((ctx) => {
     changed.Fire()
   }
 
-  function toggleCollapseAll(sessionId) {
-    const state = states.get(sessionId)
-    if (!state) return
-    const segments = state.segmentsCache || buildSegments(sessionId)
-    if (!segments.length) return
-    const allCollapsed = segments.every((segment) => collapsed.has(segment.id))
-    if (allCollapsed) {
-      for (const segment of segments) collapsed.delete(segment.id)
-    } else {
-      for (const segment of segments) collapsed.add(segment.id)
-    }
-    collapsedVersion++
+  /** Left chevron of a group: folds or unfolds the whole group. */
+  function toggleGroupCollapsed(groupKey) {
+    if (collapsedGroups.has(groupKey)) collapsedGroups.delete(groupKey)
+    else collapsedGroups.add(groupKey)
+    groupCollapsedVersion++
     changed.Fire()
   }
 
-  function translateAll(sessionId) {
-    const target = getPrefs().target
-    for (const segment of buildSegments(sessionId)) {
-      const source = segment.trimmed
-      if (!source) continue
-      const key = contentKey(source, target)
-      scheduleTranslation(segment.id, sessionId, key, source, target, true, true)
-    }
+  /** Look up the current version of a group when one of its header buttons is pressed. */
+  function findGroup(sessionId, groupKey) {
+    const state = states.get(sessionId)
+    if (!state) return undefined
+    return currentGroups(state, sessionId).find((item) => item.key === groupKey)
   }
 
-  function retrySegment(sessionId, segment) {
+  /** Right button of a group: folds or unfolds every block inside it. */
+  function toggleGroupBlocks(sessionId, groupKey) {
+    const group = findGroup(sessionId, groupKey)
+    if (!group || !group.segments.length) return
+    const allCollapsed = group.segments.every((segment) => collapsed.has(segment.id))
+    if (allCollapsed) {
+      for (const segment of group.segments) collapsed.delete(segment.id)
+    } else {
+      for (const segment of group.segments) collapsed.add(segment.id)
+    }
+    collapsedVersion++
+    // Toggling the blocks of a folded group also opens the group so the result is visible.
+    if (collapsedGroups.delete(groupKey)) groupCollapsedVersion++
+    changed.Fire()
+  }
+
+  /** Global button: folds or unfolds every group, leaving each block's own fold state alone. */
+  function toggleCollapseAllGroups(sessionId) {
+    const state = states.get(sessionId)
+    if (!state) return
+    const groups = currentGroups(state, sessionId)
+    if (!groups.length) return
+    const allCollapsed = groups.every((group) => collapsedGroups.has(group.key))
+    if (allCollapsed) {
+      for (const group of groups) collapsedGroups.delete(group.key)
+    } else {
+      for (const group of groups) collapsedGroups.add(group.key)
+    }
+    groupCollapsedVersion++
+    changed.Fire()
+  }
+
+  function flushQueuedUserSync(sessionId, state) {
+    if (!state.userSyncQueued) return
+    state.userSyncQueued = false
+    scheduleUserSync(sessionId, 120)
+  }
+
+  /**
+   * When the inbox delivers a new prompt (or a fresh turn starts streaming
+   * reasoning) read the newest user messages in small pages until an already
+   * known one is reached. This only makes the new group header appear as soon
+   * as the answer starts streaming; the regular full refresh still runs on its
+   * own schedule.
+   */
+  function scheduleUserSync(sessionId, delayMs) {
+    const state = states.get(sessionId)
+    if (!state) return
+    if (!state.loaded || state.loading || state.pendingPath || state.userPendingPath) {
+      if (state.started) state.userSyncQueued = true
+      return
+    }
+    if (state.userSyncTimer) return
+    state.userSyncTimer = task.delay(Math.max(0.01, (delayMs || 0) / 1000), () => {
+      state.userSyncTimer = null
+      syncUsers(sessionId)
+    })
+  }
+
+  function syncUsers(sessionId) {
+    const state = states.get(sessionId)
+    if (!state || !state.loaded) return
+    if (state.loading || state.pendingPath || state.userPendingPath) {
+      state.userSyncQueued = true
+      return
+    }
+    if (state.userSyncRunning) {
+      state.userSyncQueued = true
+      return
+    }
+    state.userSyncRunning = true
+    const attempt = state.attempt
+    task.spawn(async () => {
+      let changedAny = false
+      try {
+        const base = messageBase(sessionId)
+        let cursor = null
+        const fresh = []
+        for (let page = 0; page < SYNC_MAX_PAGES; page++) {
+          // Cursor pages omit `order`; the cursor carries the direction.
+          const path = cursor
+            ? `${base}?type=user&limit=${SYNC_PAGE_LIMIT}&cursor=${Server.EncodeUri(cursor)}`
+            : `${base}?type=user&order=desc&limit=${SYNC_PAGE_LIMIT}`
+          const res = await Server.RequestAsync("GET", path)
+          if (states.get(sessionId) !== state || state.attempt !== attempt || !state.loaded) return
+          if (state.loading || state.pendingPath || state.userPendingPath) {
+            state.userSyncQueued = true
+            return
+          }
+          if (!res || !res.ok) break
+          const json = res.json && typeof res.json === "object" ? res.json : null
+          const data = json && Array.isArray(json.data) ? json.data : Array.isArray(json) ? json : []
+          let known = false
+          for (const raw of data) {
+            if (!raw || raw.type !== "user" || typeof raw.id !== "string") continue
+            if (state.userIndex.has(raw.id)) {
+              known = true
+              continue
+            }
+            const created = raw.time && typeof raw.time.created === "number" ? raw.time.created : 0
+            fresh.push({ id: raw.id, created, preview: previewText(raw.text) })
+          }
+          const next =
+            json && json.cursor && typeof json.cursor.next === "string" && json.cursor.next ? json.cursor.next : null
+          if (known || !next || data.length === 0) break
+          cursor = next
+        }
+        for (const user of fresh) {
+          if (state.userIndex.has(user.id)) continue
+          state.users.push(user)
+          state.userIndex.set(user.id, user)
+          changedAny = true
+        }
+        if (changedAny) {
+          state.users.sort(compareUsers)
+          state.revision++
+          state.segmentsCache = null
+        }
+      } catch {
+      } finally {
+        state.userSyncRunning = false
+        if (states.get(sessionId) === state && state.userSyncQueued) {
+          state.userSyncQueued = false
+          scheduleUserSync(sessionId, 120)
+        }
+      }
+      if (changedAny) requestRedraw()
+    })
+  }
+
+  /** Translate or retry one block now; blocks that already have a translation are skipped. */
+  function translateSegment(sessionId, segment) {
     const source = segment.trimmed
     if (!source) return
     const target = getPrefs().target
@@ -941,7 +1388,60 @@ module.exports = plugin.defineWindow((ctx) => {
     scheduleTranslation(segment.id, sessionId, key, source, target, true, true)
   }
 
+  function translateAll(sessionId) {
+    for (const segment of buildSegments(sessionId)) translateSegment(sessionId, segment)
+  }
+
+  /** Group button: translate every block in the group that has no translation yet (or failed). */
+  function translateGroup(sessionId, groupKey) {
+    const group = findGroup(sessionId, groupKey)
+    if (!group) return
+    for (const segment of group.segments) translateSegment(sessionId, segment)
+  }
+
+  function retrySegment(sessionId, segment) {
+    translateSegment(sessionId, segment)
+  }
+
+  /** Block button for a translated block: request a fresh translation and replace the old result. */
+  function retranslateSegment(sessionId, segment) {
+    const source = segment.trimmed
+    if (!source) return
+    const target = getPrefs().target
+    const key = contentKey(source, target)
+    const existing = translations.get(key)
+    if (existing && existing.status === "translating") return
+    // An explicit retranslation wins over a pending automatic debounce for this block.
+    cancelSegmentTimer(segment.id)
+    enqueue({ key, source, target }, true)
+  }
+
+  /** Whether a group still has a block with no finished translation for `target`. */
+  function groupCanTranslate(group, target) {
+    for (const segment of group.segments) {
+      const key = segment.trimmed ? segmentKey(segment, target) : ""
+      if (!key) continue
+      const entry = translations.get(key)
+      if (!entry) {
+        // A queued or running job already covers this block even before its entry appears.
+        if (queuedKeys.has(key) || runningKeys.has(key)) continue
+        return true
+      }
+      if (entry.status === "error") return true
+    }
+    return false
+  }
+
   // Events -----------------------------------------------------------------
+
+  // A user prompt delivered from the inbox starts a new group; pick it up before
+  // the first reasoning event so the streaming block already lands in it.
+  Server.OnEvent("session.inbox.delivered").Connect((event) => {
+    if (!event || !event.data) return
+    const sessionId = event.data.sessionID
+    if (typeof sessionId !== "string") return
+    scheduleUserSync(sessionId, 60)
+  })
 
   Server.OnEvent("session.reasoning").Connect((event) => {
     if (!event || !event.data) return
@@ -956,29 +1456,29 @@ module.exports = plugin.defineWindow((ctx) => {
     const key = liveKey(messageID, ordinal)
     let live = state.live.get(key)
 
+    // The first live block of a turn (no other live blocks around) means a new
+    // answer has started: its user prompt may be new too. Further tool calls in
+    // the same turn reuse the same user group and need no extra user request.
+    const beginLive = (target) => {
+      if (target.live.size === 0) scheduleUserSync(sessionId, 120)
+      target.live.set(key, {
+        messageID,
+        ordinal,
+        text: "",
+        created: typeof event.created === "number" ? event.created : Date.now(),
+        ended: false,
+      })
+    }
+
     if (event.type === "session.reasoning.started") {
-      if (!live) {
-        state.live.set(key, {
-          messageID,
-          ordinal,
-          text: "",
-          created: typeof event.created === "number" ? event.created : Date.now(),
-          ended: false,
-        })
-      }
+      if (!live) beginLive(state)
       return
     }
 
     if (event.type === "session.reasoning.delta") {
       if (!live) {
-        live = {
-          messageID,
-          ordinal,
-          text: "",
-          created: typeof event.created === "number" ? event.created : Date.now(),
-          ended: false,
-        }
-        state.live.set(key, live)
+        beginLive(state)
+        live = state.live.get(key)
       }
       if (typeof data.delta === "string" && data.delta) {
         live.text += data.delta
@@ -990,14 +1490,8 @@ module.exports = plugin.defineWindow((ctx) => {
 
     if (event.type === "session.reasoning.ended") {
       if (!live) {
-        live = {
-          messageID,
-          ordinal,
-          text: "",
-          created: typeof event.created === "number" ? event.created : Date.now(),
-          ended: false,
-        }
-        state.live.set(key, live)
+        beginLive(state)
+        live = state.live.get(key)
       }
       if (typeof data.text === "string" && live.text !== data.text) {
         live.text = data.text
@@ -1140,17 +1634,14 @@ module.exports = plugin.defineWindow((ctx) => {
     const sc = state.scroll
     const contentVersion = changed.Version()
     let segments = []
+    let groups = []
+    let rows = []
     if (state.loaded) {
-      if (!state.segmentsCache || state.segmentsRevision !== state.revision || state.segmentsLive !== state.liveRevision) {
-        segments = buildSegments(sessionId)
-        state.segmentsCache = segments
-        state.segmentsRevision = state.revision
-        state.segmentsLive = state.liveRevision
-      } else {
-        segments = state.segmentsCache
-      }
+      segments = ensureDerived(state, sessionId)
+      groups = state.groupsCache || []
+      rows = getRows(state, groups)
     }
-    sc.count = segments.length
+    sc.count = rows.length
 
     // Keep the last measured scroll metrics across layout changes. The host reports
     // fresh maxY/y on scroll (including stickBottom changes) via onScroll; falling
@@ -1192,6 +1683,7 @@ module.exports = plugin.defineWindow((ctx) => {
       state.revision,
       state.liveRevision,
       collapsedVersion,
+      groupCollapsedVersion,
       scrollCommand.Version(),
       prefsStore.Version(),
       localeId,
@@ -1210,17 +1702,20 @@ module.exports = plugin.defineWindow((ctx) => {
       state.revision,
       state.liveRevision,
       collapsedVersion,
+      groupCollapsedVersion,
       prefsStore.Version(),
       localeId,
       sessionId,
       panelHeight,
-      segments.length,
+      rows.length,
       sc.dragging ? 1 : 0,
       sc.detached ? 1 : 0,
     ].join("|")
 
     const buildPanel = () => {
       const currentSegments = segments
+      const currentGroups = groups
+      const currentRows = rows
       const currentTarget = target
       let done = 0
       for (const segment of currentSegments) {
@@ -1229,8 +1724,9 @@ module.exports = plugin.defineWindow((ctx) => {
         if (entry && entry.status === "done") done++
       }
 
+      // The header button folds/unfolds whole groups only; each block keeps its own fold state.
       const allCollapsed =
-        currentSegments.length > 0 && currentSegments.every((segment) => collapsed.has(segment.id))
+        currentGroups.length > 0 && currentGroups.every((group) => collapsedGroups.has(group.key))
       const header = ui.row(
         { key: "ott-header", w: "full", h: HEADER_HEIGHT, px: 12, gap: 8, align: "center" },
         [
@@ -1241,8 +1737,8 @@ module.exports = plugin.defineWindow((ctx) => {
             text: I18n.T(allCollapsed ? "panel.expandAll" : "panel.collapseAll"),
             variant: "ghost-muted",
             size: "small",
-            disabled: currentSegments.length === 0,
-            onPress: view.Handler(() => toggleCollapseAll(sessionId)),
+            disabled: currentGroups.length === 0,
+            onPress: view.Handler(() => toggleCollapseAllGroups(sessionId)),
           }),
           ui.button({
             text: I18n.T("panel.all"),
@@ -1283,11 +1779,14 @@ module.exports = plugin.defineWindow((ctx) => {
           key: `ott-list:${sessionId}`,
           w: "full",
           scrollY: false,
-          count: currentSegments.length,
+          count: currentRows.length,
           estimatedRowHeight: ROW_ESTIMATE,
-          version: `${localeId}|${currentTarget}|${changed.Version()}|${state.revision}|${state.liveRevision}`,
+          version: `${localeId}|${currentTarget}|${changed.Version()}|${state.revision}|${state.liveRevision}|${collapsedVersion}|${groupCollapsedVersion}`,
           gap: ROW_GAP,
-          rowKey: (index) => currentSegments[index].id,
+          rowKey: (index) => {
+            const row = currentRows[index]
+            return row ? row.key : String(index)
+          },
           onVisibleRows: view.Handler((event) => {
             if (typeof event.first === "number" && typeof event.last === "number") {
               state.visibleRows.first = event.first
@@ -1296,22 +1795,41 @@ module.exports = plugin.defineWindow((ctx) => {
             }
           }),
           renderRow: (index) => {
-            const segment = currentSegments[index]
-            if (!segment) return ui.box({})
+            const row = currentRows[index]
+            if (!row) return ui.box({})
+            if (row.kind === "group") {
+              const group = row.group
+              const folded = collapsedGroups.has(group.key)
+              const blocksCollapsed =
+                group.segments.length > 0 && group.segments.every((segment) => collapsed.has(segment.id))
+              return renderGroup(view, {
+                group,
+                folded,
+                blocksCollapsed,
+                canTranslate: groupCanTranslate(group, currentTarget),
+                onToggle: () => toggleGroupCollapsed(group.key),
+                onToggleBlocks: () => toggleGroupBlocks(sessionId, group.key),
+                onTranslate: () => translateGroup(sessionId, group.key),
+              })
+            }
+            const segment = row.segment
             const key = segment.trimmed ? segmentKey(segment, currentTarget) : ""
             const entry = key ? translations.get(key) : undefined
             return renderBlock(view, {
               segment,
-              index,
+              index: row.index,
               entry,
+              // A job waiting for a concurrency slot has no entry yet; show it as translating.
+              pending: !!key && (queuedKeys.has(key) || runningKeys.has(key)),
               folded: collapsed.has(segment.id),
               onToggle: () => toggleCollapsed(segment.id),
               onTranslate: () => retrySegment(sessionId, segment),
+              onRetranslate: () => retranslateSegment(sessionId, segment),
             })
           },
         }
-        if (sc.targetIndex !== null && currentSegments.length > 0) {
-          listProps.scrollToIndex = clamp(sc.targetIndex, 0, currentSegments.length - 1)
+        if (sc.targetIndex !== null && currentRows.length > 0) {
+          listProps.scrollToIndex = clamp(sc.targetIndex, 0, currentRows.length - 1)
         }
         body = ui.virtualList(listProps)
       }
@@ -1364,16 +1882,16 @@ module.exports = plugin.defineWindow((ctx) => {
 
     return ui.box({ key: "ott-root", w: "full", h: "full", fill: "bg-base" }, [
       view.Memo("panel", panelVersion, buildPanel),
-      view.Memo("scrollbar", scrollVersion, () => renderScrollbar(view, sessionId, panelHeight, segments, target)),
+      view.Memo("scrollbar", scrollVersion, () => renderScrollbar(view, sessionId, panelHeight, rows, target)),
     ])
   }
 
-  function renderScrollbar(view, sessionId, panelHeight, segments, target) {
-    if (segments.length === 0) return null
+  function renderScrollbar(view, sessionId, panelHeight, rows, target) {
+    if (rows.length === 0) return null
     const state = states.get(sessionId)
     if (!state) return null
     const sc = state.scroll
-    const metrics = scrollMetrics(state, panelHeight, segments, target)
+    const metrics = scrollMetrics(state, panelHeight, rows, target)
     if (metrics.maxY < 1) return null
 
     const onDrag = view.Handler((event) => {
@@ -1381,7 +1899,7 @@ module.exports = plugin.defineWindow((ctx) => {
       const currentState = states.get(sessionId)
       if (!currentState) return
       const current = currentState.scroll
-      const cur = scrollMetrics(currentState, panelHeight, segments, target)
+      const cur = scrollMetrics(currentState, panelHeight, rows, target)
       const rawY = typeof event.y === "number" && isFinite(event.y) ? event.y : undefined
       const localY =
         rawY !== undefined && rawY >= -24 && rawY <= cur.trackH + 24
@@ -1470,9 +1988,52 @@ module.exports = plugin.defineWindow((ctx) => {
     )
   }
 
+  /**
+   * A group header: the left chevron folds/unfolds the whole group; the right
+   * buttons translate the blocks of the group and fold/unfold every block in it.
+   */
+  function renderGroup(view, props) {
+    const { group, folded, blocksCollapsed, canTranslate, onToggle, onToggleBlocks, onTranslate } = props
+    const title = group.turn > 0 ? I18n.T("group.title", { index: group.turn }) : I18n.T("group.start")
+    return ui.row(
+      { w: "full", gap: 6, align: "center", px: 8, py: 4, fill: "surface-2", radius: 6 },
+      [
+        ui.iconButton({
+          icon: folded ? "chevron-right" : "chevron-down",
+          label: I18n.T(folded ? "group.expand" : "group.collapse"),
+          variant: "ghost-muted",
+          size: "small",
+          expanded: !folded,
+          onPress: view.Handler(onToggle),
+        }),
+        ui.text(title, { size: 12, weight: "semibold", noWrap: true }),
+        group.preview
+          ? ui.text(group.preview, { size: 11, color: "text-weak", noWrap: true, truncate: true, grow: 1, minW: 0 })
+          : ui.spacer({}),
+        ui.text(I18n.T("group.count", { n: group.segments.length }), { size: 11, color: "text-weak", noWrap: true }),
+        ui.button({
+          text: I18n.T("group.translateBlocks"),
+          help: I18n.T("group.translateBlocksHelp"),
+          variant: "ghost-muted",
+          size: "small",
+          disabled: !canTranslate,
+          onPress: view.Handler(onTranslate),
+        }),
+        ui.button({
+          text: I18n.T(blocksCollapsed ? "group.expandBlocks" : "group.collapseBlocks"),
+          help: I18n.T(blocksCollapsed ? "group.expandBlocksHelp" : "group.collapseBlocksHelp"),
+          variant: "ghost-muted",
+          size: "small",
+          onPress: view.Handler(onToggleBlocks),
+        }),
+      ],
+    )
+  }
+
   function renderBlock(view, props) {
-    const { segment, index, entry, folded, onToggle, onTranslate } = props
-    const entryStatus = entry ? entry.status : undefined
+    const { segment, index, entry, folded, pending, onToggle, onTranslate, onRetranslate } = props
+    // Queued jobs have no translation entry yet but are already on their way.
+    const entryStatus = entry ? entry.status : pending ? "translating" : undefined
 
     const metaChildren = [
       ui.iconButton({
@@ -1488,7 +2049,7 @@ module.exports = plugin.defineWindow((ctx) => {
       ui.spacer({}),
     ]
 
-    if (!entry) {
+    if (!entry && entryStatus !== "translating") {
       metaChildren.push(
         ui.button({
           text: I18n.T("block.translate"),
@@ -1504,6 +2065,15 @@ module.exports = plugin.defineWindow((ctx) => {
           variant: "ghost-muted",
           size: "small",
           onPress: view.Handler(onTranslate),
+        }),
+      )
+    } else if (entryStatus === "done") {
+      metaChildren.push(
+        ui.button({
+          text: I18n.T("block.retranslate"),
+          variant: "ghost-muted",
+          size: "small",
+          onPress: view.Handler(onRetranslate),
         }),
       )
     }
@@ -1528,7 +2098,7 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     }
 
-    return ui.row({ w: "full", gap: 10 }, [
+    return ui.row({ w: "full", gap: 10, pl: 8 }, [
       ui.box({ w: 2, fill: "border-base" }),
       ui.col({ grow: 1, minW: 0, gap: 4 }, [
         ui.row({ w: "full", gap: 6, align: "center" }, metaChildren),
@@ -1577,6 +2147,19 @@ module.exports = plugin.defineWindow((ctx) => {
           ),
           ui.settingsRow(
             {
+              id: "reasoning-translate.replace",
+              title: I18n.T("settings.replace"),
+              description: I18n.T("settings.replace.description"),
+            },
+            ui.switch({
+              checked: prefs.replace,
+              onChange: view.Handler((event) => {
+                updatePrefs({ replace: !!event.checked })
+              }),
+            }),
+          ),
+          ui.settingsRow(
+            {
               id: "reasoning-translate.limit",
               title: I18n.T("settings.limit"),
               description: I18n.T("settings.limit.description"),
@@ -1616,6 +2199,8 @@ module.exports = plugin.defineWindow((ctx) => {
       const state = closedId ? states.get(closedId) : undefined
       if (state) {
         cancelSessionTimers(closedId)
+        cancelHandle(state.userSyncTimer)
+        state.userSyncTimer = null
         cancelHandle(state.scroll.targetTimer)
         state.scroll.targetTimer = null
         state.scroll.dragging = false
@@ -1666,6 +2251,11 @@ module.exports = plugin.defineWindow((ctx) => {
         id: "reasoning-translate.auto",
         title: I18n.T("settings.auto"),
         description: I18n.T("settings.auto.description"),
+      },
+      {
+        id: "reasoning-translate.replace",
+        title: I18n.T("settings.replace"),
+        description: I18n.T("settings.replace.description"),
       },
       {
         id: "reasoning-translate.limit",

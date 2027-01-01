@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "reasoning-translate"
 name = "Reasoning translation"
-version = "0.2.0"
+version = "0.3.0"
 contract = "1.23"
 entry = "init.js"
 description = "Translate each reasoning (thinking) block of an OpenCode session in a Desktop side panel."
@@ -25,6 +25,12 @@ id = "reasoning-translate.auto"
 page = "reasoning-translate"
 title = "Translate automatically"
 description = "Translate new thinking blocks while the panel is open."
+
+[[settings_search]]
+id = "reasoning-translate.replace"
+page = "reasoning-translate"
+title = "Replace original"
+description = "Replace reasoning text in the conversation with its translation (new messages only)."
 
 [[settings_search]]
 id = "reasoning-translate.limit"
